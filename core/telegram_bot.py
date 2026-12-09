@@ -1,0 +1,675 @@
+import datetime
+import html
+import json
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Optional
+
+from core.config import ConfigManager, config
+from core.db import Database, db, parse_date_safe
+
+UNIT_LABELS = {
+    "once": "一次性",
+    "minute": "分钟",
+    "hour": "小时",
+    "day": "天",
+    "week": "周",
+    "month": "个月",
+    "year": "年",
+}
+
+CURRENCY_SYMBOLS = {
+    "CNY": "¥",
+    "USD": "$",
+    "EUR": "€",
+    "HKD": "HK$",
+    "GBP": "£",
+    "JPY": "JP¥",
+    "USDT": "USDT ",
+}
+
+
+def format_event_cycle_text(ev: dict) -> str:
+    u = ev.get("event_cycle_unit", "month")
+    v = int(ev.get("event_cycle_val") or 1)
+    if u == "once":
+        return "一次性事件"
+    if v == 1 and u == "day":
+        return "每天"
+    if v == 1 and u == "week":
+        return "每周"
+    if v == 1 and u == "month":
+        return "每月"
+    if v == 3 and u == "month":
+        return "每季度 (3个月)"
+    if v == 6 and u == "month":
+        return "每半年 (6个月)"
+    if v == 1 and u == "year":
+        return "每年"
+    return f"每 {v} {UNIT_LABELS.get(u, u)}"
+
+
+def format_remind_cycle_text(ev: dict) -> str:
+    mode = ev.get("remind_mode", "interval")
+    u = ev.get("remind_unit", "day")
+    v = int(ev.get("remind_val") or 1)
+    r_time = ev.get("remind_time", "09:00")
+    if mode == "advance":
+        adv = int(ev.get("advance_days") or 0)
+        prefix = f"到期前 {adv} 天" if adv > 0 else "到期当天"
+        if u == "once":
+            return f"{prefix} {r_time} 提醒一次"
+        freq = f"每 {v} {UNIT_LABELS.get(u, u)}" if not (v == 1 and u == "day") else "每天"
+        return f"{prefix}起，{freq} {r_time} 提醒"
+    else:
+        if u == "once":
+            return f"单次提醒 ({r_time})"
+        if v == 1 and u == "day":
+            return f"每天 {r_time}"
+        if v == 1 and u == "week":
+            return f"每周 ({r_time})"
+        if v == 1 and u == "month":
+            return f"每月 ({r_time})"
+        if u in ("minute", "hour"):
+            return f"每 {v} {UNIT_LABELS.get(u, u)}"
+        return f"每 {v} {UNIT_LABELS.get(u, u)} ({r_time})"
+
+
+def format_cost_text(ev: dict) -> str:
+    cost = str(ev.get("cost") or "").strip()
+    if not cost:
+        return "无"
+    curr = str(ev.get("currency") or "CNY").strip()
+    sym = CURRENCY_SYMBOLS.get(curr, "")
+    return f"{sym}{cost} ({curr})" if sym else f"{cost} {curr}"
+
+
+class TelegramEngine:
+    def __init__(self, cfg: ConfigManager = config, database: Database = db):
+        self.cfg = cfg
+        self.db = database
+        self._stop_event = threading.Event()
+        self._offset = 0
+        self._bot_info: Optional[dict] = None
+        self._last_error: str = ""
+        self._poll_thread: Optional[threading.Thread] = None
+        self._sched_thread: Optional[threading.Thread] = None
+
+    def _build_opener(self) -> urllib.request.OpenerDirector:
+        proxy = self.cfg.get("TELEGRAM_PROXY", "").strip()
+        if proxy:
+            handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            return urllib.request.build_opener(handler)
+        return urllib.request.build_opener()
+
+    def api_call(self, method: str, payload: Optional[dict] = None, timeout: int = 25) -> dict:
+        token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("未配置 TELEGRAM_BOT_TOKEN")
+
+        url = f"https://api.telegram.org/bot{token}/{method}"
+        data = None
+        headers = {}
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+        opener = self._build_opener()
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                res = json.loads(raw)
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("description", "Telegram API 返回失败"))
+                self._last_error = ""
+                return res
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8")
+                err_json = json.loads(err_body)
+                desc = err_json.get("description") or str(e)
+            except Exception:
+                desc = err_body or str(e)
+            self._last_error = desc
+            raise RuntimeError(f"Telegram HTTP 错误: {desc}") from e
+        except Exception as e:
+            self._last_error = str(e)
+            raise
+
+    def send_document(self, chat_id: str, filename: str, content_bytes: bytes, caption: str = "") -> dict:
+        token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("未配置 TELEGRAM_BOT_TOKEN")
+
+        boundary = f"----TeleMemoBoundary{uuid.uuid4().hex}"
+        parts = []
+
+        def add_field(name: str, value: str):
+            parts.append(f"--{boundary}\r\n".encode("utf-8"))
+            parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+            parts.append(f"{value}\r\n".encode("utf-8"))
+
+        add_field("chat_id", str(chat_id))
+        if caption:
+            add_field("caption", caption)
+
+        parts.append(f"--{boundary}\r\n".encode("utf-8"))
+        parts.append(
+            f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'.encode("utf-8")
+        )
+        parts.append(b"Content-Type: application/json\r\n\r\n")
+        parts.append(content_bytes)
+        parts.append(b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+
+        body = b"".join(parts)
+        url = f"https://api.telegram.org/bot{token}/sendDocument"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        opener = self._build_opener()
+        with opener.open(req, timeout=30) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            if not res.get("ok"):
+                raise RuntimeError(res.get("description", "发送文件失败"))
+            return res
+
+    def download_telegram_file(self, file_id: str) -> bytes:
+        token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
+        res = self.api_call("getFile", {"file_id": file_id}, timeout=20)
+        file_path = res["result"]["file_path"]
+        file_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+        opener = self._build_opener()
+        with opener.open(file_url, timeout=30) as resp:
+            return resp.read()
+
+    def get_status(self, refresh: bool = False) -> dict:
+        token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
+        chat_id = self.cfg.get("TELEGRAM_CHAT_ID", "").strip()
+        if not token:
+            return {"configured": False, "connected": False, "error": "尚未配置 Bot Token"}
+        if refresh or self._bot_info is None:
+            try:
+                res = self.api_call("getMe", timeout=10)
+                self._bot_info = res.get("result")
+            except Exception as e:
+                return {
+                    "configured": True,
+                    "connected": False,
+                    "chat_id": chat_id,
+                    "error": str(e),
+                }
+        return {
+            "configured": True,
+            "connected": self._bot_info is not None and not self._last_error,
+            "bot": self._bot_info,
+            "chat_id": chat_id,
+            "error": self._last_error,
+        }
+
+    def send_message(
+        self,
+        text: str,
+        chat_id: Optional[str] = None,
+        reply_markup: Optional[dict] = None,
+        disable_preview: bool = True,
+    ) -> dict:
+        target = str(chat_id or self.cfg.get("TELEGRAM_CHAT_ID", "")).strip()
+        if not target:
+            raise RuntimeError("未配置目标 TELEGRAM_CHAT_ID")
+        payload = {
+            "chat_id": target,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": disable_preview,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self.api_call("sendMessage", payload, timeout=20)
+
+    def format_memo_message(self, memo: dict) -> str:
+        uid = html.escape(memo["uid"])
+        title = html.escape(memo["title"])
+        content = html.escape(memo["content"])
+        tags = html.escape(memo.get("tags") or "")
+        updated = html.escape(memo.get("updated_at") or "")
+
+        lines = [
+            f"📌 <b>{title}</b>",
+            f"🔑 UID：<code>{uid}</code>",
+        ]
+        if tags:
+            lines.append(f"🏷 标签：{tags}")
+        lines.extend(
+            [
+                "━━━━━━━━━━━━━━",
+                content,
+                "━━━━━━━━━━━━━━",
+                f"🕒 更新于：{updated}",
+            ]
+        )
+        return "\n".join(lines)
+
+    def format_event_reminder(self, ev: dict, is_test: bool = False) -> tuple[str, Optional[dict]]:
+        tz = self.cfg.get_timezone()
+        today = datetime.datetime.now(tz=tz).date()
+        ev_date = parse_date_safe(ev["event_date"], today)
+        diff_days = (ev_date - today).days
+
+        if diff_days > 0:
+            due_badge = f"（还有 {diff_days} 天）"
+        elif diff_days == 0:
+            due_badge = "（⚠️ 就是今天！）"
+        else:
+            due_badge = f"（已逾期 {abs(diff_days)} 天）"
+
+        header = "🧪 <b>【测试提醒】</b>" if is_test else "🔔 <b>【事件周期提醒】</b>"
+        name = html.escape(ev["name"])
+        ev_cycle = html.escape(format_event_cycle_text(ev))
+        rem_cycle = html.escape(format_remind_cycle_text(ev))
+        cost_str = html.escape(format_cost_text(ev))
+        url = (ev.get("url") or "").strip()
+        notes = html.escape(ev.get("notes") or "")
+
+        lines = [
+            f"{header} {name}",
+            "━━━━━━━━━━━━━━",
+            f"📅 目标日期：<b>{html.escape(ev['event_date'])}</b> {due_badge}",
+            f"🔄 事件周期：{ev_cycle}",
+            f"⏰ 提醒周期：{rem_cycle}",
+        ]
+        if ev.get("cost"):
+            lines.append(f"💰 费用：<b>{cost_str}</b>")
+        if url:
+            lines.append(f"🌐 网址：{html.escape(url)}")
+        if notes:
+            lines.append(f"📝 备注：{notes}")
+
+        buttons = []
+        if url and (url.startswith("http://") or url.startswith("https://")):
+            buttons.append([{"text": "🌐 打开事件网址", "url": url}])
+
+        action_row = []
+        if ev.get("event_cycle_unit") != "once":
+            action_row.append({"text": "✅ 本期已办 / 顺延下期", "callback_data": f"ev_done:{ev['id']}"})
+        else:
+            action_row.append({"text": "✅ 标记已完成", "callback_data": f"ev_done:{ev['id']}"})
+        action_row.append({"text": "💤 3小时后再提醒", "callback_data": f"ev_snooze:{ev['id']}"})
+        buttons.append(action_row)
+
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    def send_event_notification(self, ev: dict, is_test: bool = False):
+        text, markup = self.format_event_reminder(ev, is_test=is_test)
+        self.send_message(text=text, reply_markup=markup)
+        tz = self.cfg.get_timezone()
+        tag = "测试提醒" if is_test else "事件提醒"
+        self.db.add_log("event", f"{tag}已推送：{ev['name']}", "ok", tz=tz)
+
+    def send_backup_to_telegram(self) -> dict:
+        tz = self.cfg.get_timezone()
+        target = self.cfg.get("TELEGRAM_CHAT_ID", "").strip()
+        if not target:
+            raise RuntimeError("未配置 TELEGRAM_CHAT_ID")
+        backup_data = self.db.export_data(tz=tz)
+        ts_str = datetime.datetime.now(tz=tz).strftime("%Y%m%d-%H%M%S")
+        filename = f"tele-memo-backup-{ts_str}.json"
+        content_bytes = json.dumps(backup_data, ensure_ascii=False, indent=2).encode("utf-8")
+        caption = (
+            f"📦 TeleMemo 数据备份 ({ts_str})\n"
+            f"📝 便签：{len(backup_data['memos'])} 条 ｜ 🔔 事件：{len(backup_data['events'])} 个\n"
+            f"💡 换服务器后，直接把此文件发回给机器人并附言 /restore 即可一键恢复！"
+        )
+        res = self.send_document(target, filename, content_bytes, caption=caption)
+        self.db.add_log("backup", f"已发送备份文件 {filename} 到 Telegram", "ok", tz=tz)
+        return res
+
+    # ---------------- BOT POLLING & INTERACTION ----------------
+
+    def _is_authorized(self, user_id: str, chat_id: str) -> bool:
+        allowed = self.cfg.get("TELEGRAM_CHAT_ID", "").strip()
+        if not allowed:
+            return False
+        allowed_ids = {x.strip() for x in allowed.split(",") if x.strip()}
+        return str(user_id) in allowed_ids or str(chat_id) in allowed_ids
+
+    def _handle_message(self, msg: dict):
+        tz = self.cfg.get_timezone()
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        user_id = str(msg.get("from", {}).get("id", ""))
+        if not chat_id:
+            return
+
+        if not self._is_authorized(user_id, chat_id):
+            self.db.add_log("auth", f"拦截未授权访问 (User ID: {user_id})", "warn", tz=tz)
+            try:
+                self.send_message(
+                    f"⛔ 未授权访问。\n你的 Telegram ID 为 <code>{html.escape(user_id)}</code>，此机器人仅供主人私人使用。",
+                    chat_id=chat_id,
+                )
+            except Exception:
+                pass
+            return
+
+        # Handle document upload for 1-click Telegram restore!
+        doc = msg.get("document")
+        if doc:
+            caption = (msg.get("caption") or "").strip().lower()
+            fname = (doc.get("file_name") or "").lower()
+            if caption in ("/restore", "restore", "恢复", "替换") or (
+                fname.startswith("tele-memo-backup") and fname.endswith(".json")
+            ):
+                try:
+                    raw_bytes = self.download_telegram_file(doc["file_id"])
+                    payload = json.loads(raw_bytes.decode("utf-8"))
+                    stats = self.db.import_data(payload, tz=tz, mode="replace")
+                    self.db.add_log(
+                        "restore",
+                        f"通过 Telegram 恢复数据：{stats['memos_imported']} 便签, {stats['events_imported']} 事件",
+                        "ok",
+                        tz=tz,
+                    )
+                    self.send_message(
+                        "✅ <b>数据一键替换恢复成功！</b>\n"
+                        f"📌 已恢复便签：<b>{stats['memos_imported']}</b> 条\n"
+                        f"🔔 已恢复事件：<b>{stats['events_imported']}</b> 个",
+                        chat_id=chat_id,
+                    )
+                except Exception as e:
+                    self.send_message(f"❌ 恢复备份失败：{html.escape(str(e))}", chat_id=chat_id)
+                return
+
+        text = (msg.get("text") or "").strip()
+        if not text:
+            return
+
+        lower_text = text.lower()
+
+        # Commands
+        if lower_text in ("/start", "/help", "帮助"):
+            help_msg = (
+                "👋 <b>欢迎使用 TeleMemo 随身便签与事件管家</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                "🔹 <b>查询便签</b>：直接发送便签的 <b>UID</b>（例如发送 <code>wifi</code>），立即返回便签内容！\n"
+                "🔹 /list — 查看所有已保存便签的 UID 列表\n"
+                "🔹 /events — 查看所有事件、费用及下次提醒时间\n"
+                "🔹 <code>/add UID 内容</code> — 在聊天窗快速新增或更新便签\n"
+                "🔹 /backup — 导出完整备份 JSON 文件到当前对话\n"
+                "🔹 <b>一键迁移恢复</b>：将备份 <code>.json</code> 文件发送给我（附言 <code>/restore</code>）即可一键替换恢复数据！"
+            )
+            self.send_message(help_msg, chat_id=chat_id)
+            return
+
+        if lower_text in ("/list", "list", "列表", "便签"):
+            memos = self.db.list_memos()
+            if not memos:
+                self.send_message("📭 当前还没有保存任何便签。可以在网页端添加，或发送 <code>/add UID 内容</code> 创建。", chat_id=chat_id)
+                return
+            lines = [f"📚 <b>便签列表（共 {len(memos)} 条）</b>", "点击下方按钮或直接发送 UID 获取内容：", "━━━━━━━━━━━━━━"]
+            kb_rows = []
+            cur_row = []
+            for idx, m in enumerate(memos[:30], 1):
+                pin = "📌 " if m.get("pinned") else "▫️ "
+                uid_esc = html.escape(m["uid"])
+                title_esc = html.escape(m["title"])
+                lines.append(f"{pin}<code>{uid_esc}</code> — {title_esc}")
+                if len(m["uid"].encode("utf-8")) <= 48 and len(kb_rows) < 8:
+                    cur_row.append({"text": f"📄 {m['uid'][:16]}", "callback_data": f"memo:{m['uid']}"})
+                    if len(cur_row) == 3:
+                        kb_rows.append(cur_row)
+                        cur_row = []
+            if cur_row:
+                kb_rows.append(cur_row)
+            if len(memos) > 30:
+                lines.append(f"<i>… 还有 {len(memos) - 30} 条，请在网页端查看全部</i>")
+            markup = {"inline_keyboard": kb_rows} if kb_rows else None
+            self.send_message("\n".join(lines), chat_id=chat_id, reply_markup=markup)
+            return
+
+        if lower_text in ("/events", "events", "事件"):
+            events = self.db.list_events()
+            if not events:
+                self.send_message("📭 当前还没有添加任何事件提醒。", chat_id=chat_id)
+                return
+            lines = [f"🗓 <b>事件提醒列表（共 {len(events)} 个）</b>", "━━━━━━━━━━━━━━"]
+            for ev in events[:20]:
+                status_icon = "🟢" if ev["enabled"] else "⏸"
+                next_str = "已暂停/已结束"
+                if ev["enabled"] and ev.get("next_remind_at"):
+                    next_str = datetime.datetime.fromtimestamp(ev["next_remind_at"], tz=tz).strftime(
+                        "%Y-%m-%d %H:%M"
+                    )
+                cost_part = f" ｜ 💰 {html.escape(format_cost_text(ev))}" if ev.get("cost") else ""
+                lines.append(
+                    f"{status_icon} <b>{html.escape(ev['name'])}</b>\n"
+                    f"   📅 目标日：{html.escape(ev['event_date'])} ({html.escape(format_event_cycle_text(ev))}){cost_part}\n"
+                    f"   🔔 下次提醒：{next_str}"
+                )
+            self.send_message("\n".join(lines), chat_id=chat_id)
+            return
+
+        if lower_text in ("/backup", "备份"):
+            try:
+                self.send_backup_to_telegram()
+            except Exception as e:
+                self.send_message(f"❌ 导出备份失败：{html.escape(str(e))}", chat_id=chat_id)
+            return
+
+        if lower_text.startswith("/add "):
+            rest = text[5:].strip()
+            parts = rest.split(None, 1)
+            if len(parts) < 2:
+                self.send_message("用法：<code>/add 唯一UID 便签内容</code>\n例如：<code>/add wifi 家里WiFi密码是12345678</code>", chat_id=chat_id)
+                return
+            uid_arg, content_arg = parts[0].strip(), parts[1].strip()
+            try:
+                memo, created = self.db.upsert_memo_by_uid(uid_arg, content_arg, tz=tz)
+                action = "新建" if created else "更新"
+                self.db.add_log("memo", f"通过 Telegram {action}便签 UID: {memo['uid']}", "ok", tz=tz)
+                self.send_message(
+                    f"✅ 便签已{action}！发送 <code>{html.escape(memo['uid'])}</code> 即可随时调取。\n\n"
+                    + self.format_memo_message(memo),
+                    chat_id=chat_id,
+                )
+            except Exception as e:
+                self.send_message(f"❌ 保存失败：{html.escape(str(e))}", chat_id=chat_id)
+            return
+
+        # Default behavior: treat user input as Memo UID lookup!
+        lookup_uid = text[1:].strip() if text.startswith("/") else text.strip()
+        memo = self.db.get_memo_by_uid(lookup_uid)
+        if memo:
+            self.db.add_log("query", f"Telegram 查询便签 UID: {memo['uid']}", "ok", tz=tz)
+            self.send_message(self.format_memo_message(memo), chat_id=chat_id)
+            return
+
+        # Fuzzy suggestions if exact UID wasn't matched
+        suggestions = self.db.search_memos_fuzzy(lookup_uid, limit=5)
+        if suggestions:
+            lines = [
+                f"❓ 未找到 UID 为 <code>{html.escape(lookup_uid)}</code> 的便签。",
+                "你是不是想找以下便签？（点击按钮直接查看）：",
+            ]
+            kb = []
+            for s in suggestions:
+                lines.append(f"• <code>{html.escape(s['uid'])}</code> — {html.escape(s['title'])}")
+                if len(s["uid"].encode("utf-8")) <= 48:
+                    kb.append([{"text": f"📄 查看 {s['uid']} ({s['title'][:14]})", "callback_data": f"memo:{s['uid']}"}])
+            self.send_message(
+                "\n".join(lines),
+                chat_id=chat_id,
+                reply_markup={"inline_keyboard": kb} if kb else None,
+            )
+        else:
+            self.send_message(
+                f"❓ 未找到 UID 为 <code>{html.escape(lookup_uid)}</code> 的便签。\n"
+                "💡 发送 /list 可查看所有已保存的便签 UID。",
+                chat_id=chat_id,
+            )
+
+    def _handle_callback(self, cb: dict):
+        tz = self.cfg.get_timezone()
+        cb_id = cb.get("id")
+        data = cb.get("data") or ""
+        msg = cb.get("message") or {}
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        user_id = str(cb.get("from", {}).get("id", ""))
+
+        if not self._is_authorized(user_id, chat_id):
+            try:
+                self.api_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": "未授权操作"})
+            except Exception:
+                pass
+            return
+
+        if data.startswith("memo:"):
+            uid = data[5:]
+            memo = self.db.get_memo_by_uid(uid)
+            try:
+                self.api_call("answerCallbackQuery", {"callback_query_id": cb_id})
+            except Exception:
+                pass
+            if memo:
+                self.send_message(self.format_memo_message(memo), chat_id=chat_id)
+            else:
+                self.send_message(f"❓ 便签 <code>{html.escape(uid)}</code> 已不存在。", chat_id=chat_id)
+
+        elif data.startswith("ev_done:"):
+            try:
+                ev_id = int(data.split(":", 1)[1])
+                updated = self.db.complete_event_cycle(ev_id, tz=tz)
+                if updated:
+                    if updated["enabled"] and updated.get("next_remind_at"):
+                        nxt = datetime.datetime.fromtimestamp(updated["next_remind_at"], tz=tz).strftime(
+                            "%Y-%m-%d %H:%M"
+                        )
+                        tip = f"✅ 已顺延至下一周期（目标日：{updated['event_date']}，下次提醒：{nxt}）"
+                    else:
+                        tip = "✅ 一次性事件已标记完成！"
+                    self.api_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": "操作成功！"})
+                    self.send_message(f"<b>{html.escape(updated['name'])}</b>\n{tip}", chat_id=chat_id)
+                    self.db.add_log("event", f"Telegram 标记事件已办：{updated['name']}", "ok", tz=tz)
+                else:
+                    self.api_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": "该事件已删除"})
+            except Exception:
+                pass
+
+        elif data.startswith("ev_snooze:"):
+            try:
+                ev_id = int(data.split(":", 1)[1])
+                updated = self.db.snooze_event(ev_id, 3 * 3600, tz=tz)
+                if updated:
+                    nxt = datetime.datetime.fromtimestamp(updated["next_remind_at"], tz=tz).strftime("%H:%M")
+                    self.api_call(
+                        "answerCallbackQuery",
+                        {"callback_query_id": cb_id, "text": f"已延后，将在 {nxt} 再次提醒"},
+                    )
+                    self.send_message(
+                        f"💤 <b>{html.escape(updated['name'])}</b> 已延后 3 小时（将于 {nxt} 再次提醒）。",
+                        chat_id=chat_id,
+                    )
+            except Exception:
+                pass
+
+    def _poll_loop(self):
+        while not self._stop_event.is_set():
+            token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
+            if not token:
+                self._stop_event.wait(5.0)
+                continue
+
+            try:
+                if self._bot_info is None:
+                    me = self.api_call("getMe", timeout=10)
+                    self._bot_info = me.get("result")
+                    # Register bot command menu in Telegram client
+                    self.api_call(
+                        "setMyCommands",
+                        {
+                            "commands": [
+                                {"command": "list", "description": "查看所有便签 UID 列表"},
+                                {"command": "events", "description": "查看所有事件与下次提醒"},
+                                {"command": "backup", "description": "导出完整备份文件到聊天窗"},
+                                {"command": "help", "description": "使用说明与快捷指令"},
+                            ]
+                        },
+                        timeout=10,
+                    )
+
+                res = self.api_call(
+                    "getUpdates",
+                    {
+                        "offset": self._offset,
+                        "timeout": 20,
+                        "allowed_updates": ["message", "callback_query"],
+                    },
+                    timeout=28,
+                )
+                updates = res.get("result") or []
+                for upd in updates:
+                    upd_id = upd.get("update_id", 0)
+                    if upd_id >= self._offset:
+                        self._offset = upd_id + 1
+                    try:
+                        if "message" in upd:
+                            self._handle_message(upd["message"])
+                        elif "callback_query" in upd:
+                            self._handle_callback(upd["callback_query"])
+                    except Exception as inner_e:
+                        self.db.add_log("error", f"处理消息异常: {inner_e}", "error", tz=self.cfg.get_timezone())
+            except Exception:
+                self._stop_event.wait(5.0)
+
+    def _scheduler_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
+                chat_id = self.cfg.get("TELEGRAM_CHAT_ID", "").strip()
+                if token and chat_id:
+                    now_ts = int(time.time())
+                    due_list = self.db.get_due_events(now_ts)
+                    tz = self.cfg.get_timezone()
+                    for ev in due_list:
+                        if self._stop_event.is_set():
+                            break
+                        try:
+                            self.send_event_notification(ev, is_test=False)
+                            self.db.mark_event_reminded(ev["id"], now_ts=now_ts, tz=tz)
+                        except Exception as send_err:
+                            self.db.add_log(
+                                "error",
+                                f"事件 [{ev['name']}] 推送失败，稍后重试: {send_err}",
+                                "error",
+                                tz=tz,
+                            )
+            except Exception:
+                pass
+            self._stop_event.wait(15.0)
+
+    def reset_bot_cache(self):
+        self._bot_info = None
+        self._last_error = ""
+
+    def start_background_workers(self):
+        if self._poll_thread and self._poll_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._poll_thread = threading.Thread(target=self._poll_loop, name="TelegramPoller", daemon=True)
+        self._sched_thread = threading.Thread(target=self._scheduler_loop, name="EventScheduler", daemon=True)
+        self._poll_thread.start()
+        self._sched_thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+
+
+bot_engine = TelegramEngine()

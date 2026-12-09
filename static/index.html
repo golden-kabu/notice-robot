@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#2563eb" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>TeleMemo — 随身便签与事件提醒管家</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- 登录锁屏（仅当配置了 WEB_PASSWORD 时显示） -->
+  <div id="login-overlay" class="login-overlay hidden">
+    <div class="login-card">
+      <div class="login-logo">
+        <img src="/static/icon.svg" alt="TeleMemo" />
+      </div>
+      <h2>TeleMemo 访问验证</h2>
+      <p class="muted">请输入网页访问密码以解锁便签与事件</p>
+      <form id="login-form">
+        <input type="password" id="login-password" placeholder="输入访问密码..." autocomplete="current-password" required />
+        <button type="submit" class="btn btn-primary btn-block">解锁进入</button>
+      </form>
+      <p id="login-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <!-- 顶部导航栏 -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <img src="/static/icon.svg" alt="logo" class="brand-icon" />
+        <div>
+          <h1 class="brand-title">TeleMemo</h1>
+          <span class="brand-sub">随身便签 · 周期事件机器人</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="bot-pill" class="bot-pill" type="button" title="点击查看机器人配置与状态">
+          <span class="status-dot" id="bot-dot"></span>
+          <span id="bot-status-text">检测机器人...</span>
+        </button>
+        <button id="theme-toggle" class="icon-btn" type="button" title="切换深色/浅色主题" aria-label="切换主题">
+          🌙
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 主导航标签 -->
+  <nav class="tabbar">
+    <div class="container tabbar-inner">
+      <button class="tab-btn active" data-tab="memos" type="button">
+        <span>📝 随身便签</span>
+        <span class="badge" id="badge-memos">0</span>
+      </button>
+      <button class="tab-btn" data-tab="events" type="button">
+        <span>🔔 事件提醒</span>
+        <span class="badge" id="badge-events">0</span>
+      </button>
+      <button class="tab-btn" data-tab="settings" type="button">
+        <span>🚀 迁移与设置</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- 主内容区 -->
+  <main class="container main-content">
+    <!-- ==================== TAB 1: 随身便签 ==================== -->
+    <section id="tab-memos" class="tab-panel active">
+      <!-- 快速写便签面板 -->
+      <div class="card composer-card">
+        <div class="card-header">
+          <h2 id="memo-form-title">✍️ 快速记录新便签</h2>
+          <span class="hint-pill">向 Telegram 机器人发送 UID 即可随时取回内容</span>
+        </div>
+        <form id="memo-form">
+          <input type="hidden" id="memo-edit-id" value="" />
+          <div class="form-row memo-top-row">
+            <div class="form-group uid-group">
+              <label for="memo-uid">唯一 UID <span class="req">*</span></label>
+              <div class="input-with-action">
+                <input
+                  type="text"
+                  id="memo-uid"
+                  placeholder="例如: wifi / vps1 / 银行卡 / 101"
+                  required
+                  autocomplete="off"
+                />
+                <button type="button" id="btn-random-uid" class="mini-action-btn" title="随机生成简短唯一 UID">
+                  🎲 随机
+                </button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="memo-title">便签标题 <span class="opt">(选填，留空自动取首行)</span></label>
+              <input type="text" id="memo-title" placeholder="例如: 家里路由器与宽带账号" autocomplete="off" />
+            </div>
+
+            <div class="form-group tags-group">
+              <label for="memo-tags">分类标签 <span class="opt">(选填)</span></label>
+              <input type="text" id="memo-tags" placeholder="如: 密码, 服务器" autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="memo-content">便签内容 <span class="req">*</span> <span class="opt">(支持 Ctrl + Enter 快捷保存)</span></label>
+            <textarea
+              id="memo-content"
+              rows="4"
+              placeholder="写下容易忘的账号、地址、命令、备忘信息..."
+              required
+            ></textarea>
+          </div>
+
+          <div class="composer-footer">
+            <label class="checkbox-label">
+              <input type="checkbox" id="memo-pinned" />
+              <span>📌 置顶此便签</span>
+            </label>
+            <div class="btn-group">
+              <button type="button" id="memo-cancel-btn" class="btn btn-ghost hidden">取消编辑</button>
+              <button type="submit" id="memo-submit-btn" class="btn btn-primary">💾 保存便签</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- 搜索与列表工具栏 -->
+      <div class="toolbar">
+        <div class="search-box">
+          <span class="search-icon">🔍</span>
+          <input type="search" id="memo-search" placeholder="搜索便签 UID、标题、标签或内容..." />
+        </div>
+        <div class="toolbar-meta" id="memo-count-label">共 0 条便签</div>
+      </div>
+
+      <!-- 便签卡片网格 -->
+      <div id="memo-list" class="memo-grid"></div>
+    </section>
+
+    <!-- ==================== TAB 2: 事件提醒 ==================== -->
+    <section id="tab-events" class="tab-panel hidden">
+      <!-- 顶部统计概览 -->
+      <div class="stats-bar">
+        <div class="stat-card">
+          <span class="stat-label">启用中事件</span>
+          <strong class="stat-value" id="stat-events-active">0</strong>
+        </div>
+        <div class="stat-card warn">
+          <span class="stat-label">7 天内到期/目标</span>
+          <strong class="stat-value" id="stat-events-soon">0</strong>
+        </div>
+        <div class="stat-card accent">
+          <span class="stat-label">周期费用汇总</span>
+          <strong class="stat-value stat-cost" id="stat-events-cost">无费用项</strong>
+        </div>
+      </div>
+
+      <!-- 事件操作栏 -->
+      <div class="toolbar">
+        <div class="search-box">
+          <span class="search-icon">🔍</span>
+          <input type="search" id="event-search" placeholder="搜索事件名称、网址、费用或备注..." />
+        </div>
+        <div class="filter-pills" id="event-filters">
+          <button type="button" class="pill active" data-filter="all">全部</button>
+          <button type="button" class="pill" data-filter="active">启用中</button>
+          <button type="button" class="pill" data-filter="soon">7天内</button>
+          <button type="button" class="pill" data-filter="paused">已暂停</button>
+        </div>
+        <button type="button" id="btn-new-event" class="btn btn-primary">➕ 添加事件</button>
+      </div>
+
+      <!-- 事件列表 -->
+      <div id="event-list" class="event-list"></div>
+    </section>
+
+    <!-- ==================== TAB 3: 迁移与设置 ==================== -->
+    <section id="tab-settings" class="tab-panel hidden">
+      <div class="settings-grid">
+        <!-- 一键迁移与数据备份卡片 -->
+        <div class="card">
+          <div class="card-header">
+            <h2>📦 换服务器一键迁移 / 数据备份</h2>
+            <span class="tag tag-green">零损替换</span>
+          </div>
+          <p class="muted desc-text">
+            换服务器时，只需在新服务器克隆 GitHub 仓库并运行 <code>bash deploy.sh</code>，然后在此处一键导入备份（或直接在 Telegram 把备份文件发回给机器人），即可完整替换所有便签、UID、事件与配置。
+          </p>
+
+          <div class="migration-box">
+            <h3>1️⃣ 导出当前服务器数据</h3>
+            <label class="checkbox-label" style="margin: 10px 0 14px;">
+              <input type="checkbox" id="export-include-config" checked />
+              <span>同时打包机器人 Token、账号 ID 与时区配置（换服务器一键迁移推荐勾选）</span>
+            </label>
+            <div class="btn-wrap">
+              <button type="button" id="btn-export-json" class="btn btn-primary">📥 下载备份数据包 (.json)</button>
+              <button type="button" id="btn-backup-tg" class="btn btn-outline">✈️ 一键发送备份到 Telegram</button>
+            </div>
+          </div>
+
+          <div class="migration-box">
+            <h3>2️⃣ 导入数据包（一键替换或合并）</h3>
+            <div class="radio-row">
+              <label class="radio-label">
+                <input type="radio" name="import-mode" value="replace" checked />
+                <span><strong>覆盖替换全部数据</strong>（换新服务器一键还原推荐）</span>
+              </label>
+              <label class="radio-label">
+                <input type="radio" name="import-mode" value="merge" />
+                <span><strong>合并导入</strong>（保留现有数据，相同 UID 更新）</span>
+              </label>
+            </div>
+            <label class="checkbox-label" style="margin: 8px 0 14px;">
+              <input type="checkbox" id="import-apply-config" checked />
+              <span>若备份中包含机器人与时区配置，同时自动应用</span>
+            </label>
+            <div class="file-upload-row">
+              <input type="file" id="import-file-input" accept=".json,application/json" />
+              <button type="button" id="btn-import-json" class="btn btn-primary">📤 立即导入恢复</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Telegram 机器人与安全配置卡片 -->
+        <div class="card">
+          <div class="card-header">
+            <h2>🤖 Telegram 机器人与系统设置</h2>
+            <span id="settings-bot-badge" class="tag">检测中</span>
+          </div>
+
+          <form id="settings-form">
+            <div class="form-group">
+              <label for="cfg-bot-token">Telegram Bot Token <span class="req">*</span></label>
+              <div class="input-with-action">
+                <input type="password" id="cfg-bot-token" placeholder="例如 9134714197:AAGc..." required />
+                <button type="button" id="btn-toggle-token" class="mini-action-btn">👁 显示</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-chat-id">你的 Telegram 账号 ID <span class="req">*</span> <span class="opt">(仅允许此 ID 查询便签和接收提醒)</span></label>
+              <input type="text" id="cfg-chat-id" placeholder="例如 8300431826（多个 ID 用英文逗号分隔）" required />
+            </div>
+
+            <div class="form-row two-col">
+              <div class="form-group">
+                <label for="cfg-tz-offset">提醒时区 (UTC 偏移小时)</label>
+                <div class="input-with-action">
+                  <input type="text" id="cfg-tz-offset" placeholder="auto 或 8 / -5" />
+                  <button type="button" id="btn-sync-tz" class="mini-action-btn" title="填入当前浏览器所在时区">📍 同步本机</button>
+                </div>
+                <small class="help-text" id="tz-current-hint">当前生效时区：加载中...</small>
+              </div>
+
+              <div class="form-group">
+                <label for="cfg-proxy">Telegram 代理 <span class="opt">(选填)</span></label>
+                <input type="text" id="cfg-proxy" placeholder="海外VPS留空，本地可填 http://127.0.0.1:7890" />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-web-password">网页访问密码 <span class="opt">(公网部署建议设置；不修改请留空)</span></label>
+              <div class="input-with-action">
+                <input type="password" id="cfg-web-password" placeholder="留空保持原状；输入新密码则启用/更新密码" />
+                <button type="button" id="btn-clear-password" class="mini-action-btn" title="取消网页密码保护">🔓 设为免密</button>
+              </div>
+              <small class="help-text" id="pwd-status-hint">当前状态：免密直接打开</small>
+            </div>
+
+            <div class="btn-wrap" style="margin-top: 16px;">
+              <button type="submit" class="btn btn-primary">💾 保存系统设置</button>
+              <button type="button" id="btn-test-tg" class="btn btn-outline">📨 发送 Telegram 测试消息</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- 最近运行日志 -->
+      <div class="card" style="margin-top: 20px;">
+        <div class="card-header">
+          <h2>📜 机器人提醒与查询日志</h2>
+          <button type="button" id="btn-refresh-logs" class="btn btn-ghost btn-sm">🔄 刷新</button>
+        </div>
+        <div id="log-list" class="log-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== 添加/编辑事件弹窗 ==================== -->
+  <div id="event-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="event-modal-title">➕ 添加新事件</h2>
+        <button type="button" id="event-modal-close" class="icon-btn" aria-label="关闭">✕</button>
+      </div>
+
+      <form id="event-form">
+        <input type="hidden" id="ev-id" value="" />
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="ev-name">事件名称 <span class="req">*</span></label>
+            <input type="text" id="ev-name" placeholder="例如: 搬瓦工 VPS 续费 / 房租 / 域名到期" required />
+          </div>
+
+          <div class="form-group">
+            <label for="ev-date">目标日期 / 下次事件日期 <span class="req">*</span></label>
+            <input type="date" id="ev-date" required />
+          </div>
+        </div>
+
+        <!-- 事件周期 -->
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="ev-cycle-preset">事件周期（事件本身多久发生一次）</label>
+            <select id="ev-cycle-preset">
+              <option value="1:month">每月 (每 1 个月)</option>
+              <option value="3:month">每季度 (每 3 个月)</option>
+              <option value="6:month">每半年 (每 6 个月)</option>
+              <option value="1:year">每年 (每 1 年)</option>
+              <option value="1:week">每周 (每 1 周)</option>
+              <option value="1:day">每天 (每 1 天)</option>
+              <option value="1:once">一次性事件 (不循环)</option>
+              <option value="custom">自定义事件周期...</option>
+            </select>
+          </div>
+
+          <div class="form-group hidden" id="ev-cycle-custom-box">
+            <label>自定义事件周期</label>
+            <div class="inline-inputs">
+              <span>每</span>
+              <input type="number" id="ev-cycle-val" min="1" max="3650" value="1" />
+              <select id="ev-cycle-unit">
+                <option value="day">天</option>
+                <option value="week">周</option>
+                <option value="month" selected>个月</option>
+                <option value="year">年</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- 提醒周期模式 -->
+        <div class="remind-box">
+          <label class="box-title">🔔 Telegram 提醒周期设置</label>
+          <div class="mode-tabs">
+            <label class="mode-tab">
+              <input type="radio" name="ev-remind-mode" value="interval" checked />
+              <span>🔁 按固定提醒周期循环提醒</span>
+            </label>
+            <label class="mode-tab">
+              <input type="radio" name="ev-remind-mode" value="advance" />
+              <span>⏳ 到期前提前提醒（适合续费/账单）</span>
+            </label>
+          </div>
+
+          <!-- 模式 A: 固定周期 -->
+          <div id="remind-mode-interval" class="remind-subpanel">
+            <div class="inline-inputs wrap">
+              <span>每隔</span>
+              <input type="number" id="ev-int-val" min="1" max="3650" value="1" />
+              <select id="ev-int-unit">
+                <option value="day" selected>天</option>
+                <option value="week">周</option>
+                <option value="month">个月</option>
+                <option value="hour">小时</option>
+                <option value="minute">分钟</option>
+                <option value="once">仅在目标日提醒一次</option>
+              </select>
+              <span>在时间</span>
+              <input type="time" id="ev-remind-time" value="09:00" />
+              <span>发送 Telegram 提醒</span>
+            </div>
+          </div>
+
+          <!-- 模式 B: 到期前提醒 -->
+          <div id="remind-mode-advance" class="remind-subpanel hidden">
+            <div class="inline-inputs wrap">
+              <span>在目标日期前提前</span>
+              <input type="number" id="ev-adv-days" min="0" max="365" value="3" />
+              <span>天开始，</span>
+              <select id="ev-adv-freq">
+                <option value="1:day" selected>每天提醒一次</option>
+                <option value="12:hour">每 12 小时提醒一次</option>
+                <option value="6:hour">每 6 小时提醒一次</option>
+                <option value="2:day">每 2 天提醒一次</option>
+                <option value="1:once">仅提醒一次</option>
+              </select>
+              <span>，提醒时间</span>
+              <input type="time" id="ev-adv-time" value="09:00" />
+            </div>
+          </div>
+
+          <div class="schedule-preview" id="ev-schedule-preview">
+            💡 提醒预览：将按照设定周期通过你的 Telegram 机器人自动推送提醒。
+          </div>
+        </div>
+
+        <!-- 费用 & 网址 -->
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="ev-cost">费用 <span class="opt">(选填)</span></label>
+            <div class="inline-inputs">
+              <input type="text" id="ev-cost" placeholder="例如: 49.99 或 199" style="flex:1;" />
+              <select id="ev-currency" style="width: 115px;">
+                <option value="CNY">CNY (¥)</option>
+                <option value="USD">USD ($)</option>
+                <option value="HKD">HKD (HK$)</option>
+                <option value="EUR">EUR (€)</option>
+                <option value="USDT">USDT</option>
+                <option value="GBP">GBP (£)</option>
+                <option value="JPY">JPY (¥)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="ev-url">相关网址 <span class="opt">(选填，提醒消息附带一键打开按钮)</span></label>
+            <input type="text" id="ev-url" placeholder="例如: https://console.cloud.com" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="ev-notes">备注信息 <span class="opt">(选填，如绑定邮箱、付款方式或关联便签 UID)</span></label>
+          <textarea id="ev-notes" rows="2" placeholder="可选备注说明..."></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <label class="checkbox-label">
+            <input type="checkbox" id="ev-enabled" checked />
+            <span>启用自动提醒</span>
+          </label>
+          <div class="btn-group">
+            <button type="button" id="ev-cancel-btn" class="btn btn-ghost">取消</button>
+            <button type="submit" class="btn btn-primary">💾 保存事件</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 全局轻提示 Toast -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

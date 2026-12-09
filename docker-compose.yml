@@ -1,0 +1,11 @@
+services:
+  telememo:
+    build: .
+    container_name: telememo-hub
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data

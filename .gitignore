@@ -1,0 +1,20 @@
+# Secret environment configuration (NEVER commit real tokens to public GitHub!)
+.env
+
+# Local runtime data & SQLite database
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Python cache & logs
+__pycache__/
+*.py[cod]
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
