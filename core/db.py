@@ -1,5 +1,6 @@
 import calendar
 import datetime
+import json
 import sqlite3
 import threading
 import time
@@ -7,6 +8,16 @@ from pathlib import Path
 from typing import Optional
 
 from core.config import DATA_DIR, DB_PATH
+
+DEFAULT_FX_RATES_TO_CNY = {
+    "CNY": 1.0,
+    "USD": 7.25,
+    "USDT": 7.25,
+    "HKD": 0.93,
+    "EUR": 7.85,
+    "GBP": 9.15,
+    "JPY": 0.048,
+}
 
 
 def add_months(dt_date: datetime.date, months: int) -> datetime.date:
@@ -277,6 +288,57 @@ class Database:
                     summary TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'ok',
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS savings_accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '银行定期',
+                    currency TEXT NOT NULL DEFAULT 'CNY',
+                    balance REAL NOT NULL DEFAULT 0.0,
+                    interest_rate REAL NOT NULL DEFAULT 0.0,
+                    maturity_date TEXT NOT NULL DEFAULT '',
+                    include_in_total INTEGER NOT NULL DEFAULT 1,
+                    notes TEXT NOT NULL DEFAULT '',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS savings_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id INTEGER NOT NULL,
+                    tx_type TEXT NOT NULL DEFAULT 'deposit',
+                    amount REAL NOT NULL DEFAULT 0.0,
+                    delta REAL NOT NULL DEFAULT 0.0,
+                    balance_after REAL NOT NULL DEFAULT 0.0,
+                    category TEXT NOT NULL DEFAULT '工资结余',
+                    tx_date TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (account_id) REFERENCES savings_accounts(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_savings_records_date ON savings_records(tx_date DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_savings_records_acc ON savings_records(account_id);
+
+                CREATE TABLE IF NOT EXISTS savings_goals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    target_amount REAL NOT NULL DEFAULT 0.0,
+                    currency TEXT NOT NULL DEFAULT 'CNY',
+                    link_mode TEXT NOT NULL DEFAULT 'all',
+                    linked_account_id INTEGER,
+                    manual_amount REAL NOT NULL DEFAULT 0.0,
+                    deadline TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -694,6 +756,814 @@ class Database:
                     (new_date, next_ts, ev["id"]),
                 )
 
+    # ---------------- SAVINGS & WEALTH TRACKER ----------------
+
+    def get_fx_settings(self) -> dict:
+        rates = dict(DEFAULT_FX_RATES_TO_CNY)
+        primary = "CNY"
+        with self._lock, self._connect() as conn:
+            row_r = conn.execute("SELECT value FROM kv_store WHERE key = 'fx_rates_to_cny'").fetchone()
+            if row_r:
+                try:
+                    loaded = json.loads(row_r["value"])
+                    if isinstance(loaded, dict):
+                        for k, v in loaded.items():
+                            fv = float(v)
+                            if fv > 0:
+                                rates[str(k).upper()] = fv
+                except Exception:
+                    pass
+            row_p = conn.execute("SELECT value FROM kv_store WHERE key = 'primary_currency'").fetchone()
+            if row_p and str(row_p["value"]).strip().upper() in rates:
+                primary = str(row_p["value"]).strip().upper()
+        rates["CNY"] = 1.0
+        return {"primary_currency": primary, "fx_rates_to_cny": rates}
+
+    def update_fx_settings(self, primary_currency: str, fx_rates_to_cny: Optional[dict] = None) -> dict:
+        cur_settings = self.get_fx_settings()
+        rates = cur_settings["fx_rates_to_cny"]
+        if isinstance(fx_rates_to_cny, dict):
+            for k, v in fx_rates_to_cny.items():
+                code = str(k).strip().upper()
+                if not code:
+                    continue
+                val = float(v)
+                if val <= 0:
+                    raise ValueError(f"币种 {code} 的汇率必须大于 0")
+                rates[code] = round(val, 6)
+        rates["CNY"] = 1.0
+        primary = str(primary_currency or cur_settings["primary_currency"]).strip().upper()
+        if primary not in rates:
+            primary = "CNY"
+
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO kv_store (key, value) VALUES ('fx_rates_to_cny', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(rates, ensure_ascii=False),),
+            )
+            conn.execute(
+                "INSERT INTO kv_store (key, value) VALUES ('primary_currency', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (primary,),
+            )
+        return {"primary_currency": primary, "fx_rates_to_cny": rates}
+
+    @staticmethod
+    def _convert_currency(amount: float, from_cur: str, to_cur: str, rates_to_cny: dict) -> float:
+        f_code = (from_cur or "CNY").upper()
+        t_code = (to_cur or "CNY").upper()
+        if f_code == t_code:
+            return round(float(amount), 2)
+        in_cny = float(amount) * float(rates_to_cny.get(f_code, 1.0))
+        target_rate = float(rates_to_cny.get(t_code, 1.0)) or 1.0
+        return round(in_cny / target_rate, 2)
+
+    def list_savings_accounts(self) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM savings_accounts ORDER BY sort_order ASC, balance DESC, id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_savings_account(self, account_id: int) -> Optional[dict]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM savings_accounts WHERE id = ?", (account_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_or_create_default_savings_account(
+        self, tz: datetime.timezone, account_name: str = "", currency: str = "CNY"
+    ) -> dict:
+        clean_name = (account_name or "").strip()
+        with self._lock, self._connect() as conn:
+            if clean_name:
+                found = conn.execute(
+                    "SELECT * FROM savings_accounts WHERE name = ? COLLATE NOCASE", (clean_name,)
+                ).fetchone()
+                if found:
+                    return dict(found)
+            else:
+                first = conn.execute(
+                    "SELECT * FROM savings_accounts ORDER BY sort_order ASC, id ASC LIMIT 1"
+                ).fetchone()
+                if first:
+                    return dict(first)
+
+        return self.create_savings_account(
+            {
+                "name": clean_name or "默认储蓄金库",
+                "category": "活期/余额宝",
+                "currency": currency or "CNY",
+                "balance": 0.0,
+            },
+            tz=tz,
+        )
+
+    def create_savings_account(self, data: dict, tz: datetime.timezone) -> dict:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValueError("存款账户名称不能为空")
+        category = str(data.get("category") or "银行定期").strip() or "银行定期"
+        currency = str(data.get("currency") or "CNY").strip().upper() or "CNY"
+        try:
+            balance = round(float(data.get("balance") or 0.0), 2)
+        except ValueError as e:
+            raise ValueError("初始余额必须是有效数字") from e
+        if balance < 0:
+            raise ValueError("账户余额不能为负数")
+
+        try:
+            interest_rate = round(max(0.0, float(data.get("interest_rate") or 0.0)), 4)
+        except ValueError:
+            interest_rate = 0.0
+
+        maturity_raw = str(data.get("maturity_date") or "").strip()
+        maturity_date = ""
+        if maturity_raw:
+            maturity_date = parse_date_safe(maturity_raw, datetime.datetime.now(tz=tz).date()).isoformat()
+
+        include_in_total = 1 if data.get("include_in_total", True) else 0
+        notes = str(data.get("notes") or "").strip()
+        now_str = self._now_iso(tz)
+        today_str = datetime.datetime.now(tz=tz).date().isoformat()
+
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO savings_accounts (
+                    name, category, currency, balance, interest_rate,
+                    maturity_date, include_in_total, notes, sort_order, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    name,
+                    category,
+                    currency,
+                    balance,
+                    interest_rate,
+                    maturity_date,
+                    include_in_total,
+                    notes,
+                    now_str,
+                    now_str,
+                ),
+            )
+            acc_id = cur.lastrowid
+            if balance > 0 and data.get("record_initial", True):
+                conn.execute(
+                    """
+                    INSERT INTO savings_records (
+                        account_id, tx_type, amount, delta, balance_after,
+                        category, tx_date, notes, created_at
+                    ) VALUES (?, 'adjust', ?, ?, ?, '初始建账', ?, '创建账户初始余额', ?)
+                    """,
+                    (acc_id, balance, balance, balance, today_str, now_str),
+                )
+            row = conn.execute("SELECT * FROM savings_accounts WHERE id = ?", (acc_id,)).fetchone()
+            return dict(row)
+
+    def update_savings_account(self, account_id: int, data: dict, tz: datetime.timezone) -> dict:
+        with self._lock, self._connect() as conn:
+            old = conn.execute("SELECT * FROM savings_accounts WHERE id = ?", (account_id,)).fetchone()
+            if not old:
+                raise ValueError("存款账户不存在")
+
+            name = str(data.get("name", old["name"])).strip()
+            if not name:
+                raise ValueError("存款账户名称不能为空")
+            category = str(data.get("category", old["category"])).strip() or "银行定期"
+            currency = str(data.get("currency", old["currency"])).strip().upper() or "CNY"
+
+            new_balance = float(old["balance"])
+            if "balance" in data and data["balance"] is not None and str(data["balance"]).strip() != "":
+                try:
+                    new_balance = round(float(data["balance"]), 2)
+                except ValueError as e:
+                    raise ValueError("账户余额必须是有效数字") from e
+                if new_balance < 0:
+                    raise ValueError("账户余额不能为负数")
+
+            try:
+                interest_rate = round(max(0.0, float(data.get("interest_rate", old["interest_rate"]) or 0.0)), 4)
+            except ValueError:
+                interest_rate = float(old["interest_rate"])
+
+            if "maturity_date" in data:
+                m_raw = str(data.get("maturity_date") or "").strip()
+                maturity_date = (
+                    parse_date_safe(m_raw, datetime.datetime.now(tz=tz).date()).isoformat() if m_raw else ""
+                )
+            else:
+                maturity_date = old["maturity_date"]
+
+            include_in_total = 1 if data.get("include_in_total", old["include_in_total"]) else 0
+            notes = str(data.get("notes", old["notes"])).strip()
+            now_str = self._now_iso(tz)
+            today_str = datetime.datetime.now(tz=tz).date().isoformat()
+
+            delta = round(new_balance - float(old["balance"]), 2)
+            conn.execute(
+                """
+                UPDATE savings_accounts SET
+                    name = ?, category = ?, currency = ?, balance = ?, interest_rate = ?,
+                    maturity_date = ?, include_in_total = ?, notes = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name,
+                    category,
+                    currency,
+                    new_balance,
+                    interest_rate,
+                    maturity_date,
+                    include_in_total,
+                    notes,
+                    now_str,
+                    account_id,
+                ),
+            )
+            if abs(delta) >= 0.005:
+                conn.execute(
+                    """
+                    INSERT INTO savings_records (
+                        account_id, tx_type, amount, delta, balance_after,
+                        category, tx_date, notes, created_at
+                    ) VALUES (?, 'adjust', ?, ?, ?, '余额校准', ?, '编辑账户直接调整余额', ?)
+                    """,
+                    (account_id, abs(delta), delta, new_balance, today_str, now_str),
+                )
+            row = conn.execute("SELECT * FROM savings_accounts WHERE id = ?", (account_id,)).fetchone()
+            return dict(row)
+
+    def delete_savings_account(self, account_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE savings_goals SET link_mode = 'manual', linked_account_id = NULL WHERE linked_account_id = ?",
+                (account_id,),
+            )
+            cur = conn.execute("DELETE FROM savings_accounts WHERE id = ?", (account_id,))
+            return cur.rowcount > 0
+
+    # -------- Savings Records (Deposits / Withdrawals / Adjustments / Transfers) --------
+
+    def list_savings_records(
+        self,
+        account_id: Optional[int] = None,
+        tx_type: str = "",
+        month: str = "",
+        search: str = "",
+        limit: int = 120,
+    ) -> list[dict]:
+        clauses = []
+        params = []
+        if account_id:
+            clauses.append("r.account_id = ?")
+            params.append(int(account_id))
+        if tx_type:
+            clauses.append("r.tx_type = ?")
+            params.append(tx_type.strip())
+        if month:
+            clauses.append("r.tx_date LIKE ?")
+            params.append(f"{month.strip()}%")
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append("(r.category LIKE ? OR r.notes LIKE ? OR a.name LIKE ?)")
+            params.extend([like, like, like])
+
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(1000, int(limit or 120))))
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT r.*, a.name AS account_name, a.currency AS currency
+                FROM savings_records r
+                JOIN savings_accounts a ON a.id = r.account_id
+                {where_sql}
+                ORDER BY r.tx_date DESC, r.id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def create_savings_record(self, data: dict, tz: datetime.timezone) -> dict:
+        tx_type = str(data.get("tx_type") or "deposit").strip()
+        if tx_type not in ("deposit", "withdraw", "adjust"):
+            raise ValueError("无效的流水类型（需为 deposit / withdraw / adjust）")
+
+        acc_id = data.get("account_id")
+        if not acc_id:
+            acc = self.get_or_create_default_savings_account(tz=tz, currency=data.get("currency") or "CNY")
+            acc_id = acc["id"]
+        else:
+            acc_id = int(acc_id)
+
+        try:
+            raw_val = round(float(data.get("amount") if data.get("amount") is not None else 0.0), 2)
+        except ValueError as e:
+            raise ValueError("请输入有效的金额数字") from e
+
+        if tx_type in ("deposit", "withdraw") and raw_val <= 0:
+            raise ValueError("存入或支取金额必须大于 0")
+        if tx_type == "adjust" and raw_val < 0:
+            raise ValueError("校准后的余额不能小于 0")
+
+        default_cat = {"deposit": "工资结余", "withdraw": "日常支取", "adjust": "余额校准"}[tx_type]
+        category = str(data.get("category") or "").strip() or default_cat
+        today = datetime.datetime.now(tz=tz).date()
+        tx_date = parse_date_safe(str(data.get("tx_date") or today.isoformat()), today).isoformat()
+        notes = str(data.get("notes") or "").strip()
+        now_str = self._now_iso(tz)
+
+        with self._lock, self._connect() as conn:
+            acc_row = conn.execute("SELECT * FROM savings_accounts WHERE id = ?", (acc_id,)).fetchone()
+            if not acc_row:
+                raise ValueError("关联的存款账户不存在")
+
+            old_bal = float(acc_row["balance"])
+            if tx_type == "deposit":
+                delta = raw_val
+                amount = raw_val
+                new_bal = round(old_bal + delta, 2)
+            elif tx_type == "withdraw":
+                if raw_val > old_bal + 1e-6:
+                    raise ValueError(
+                        f"账户「{acc_row['name']}」当前余额不足（当前: {old_bal:.2f} {acc_row['currency']}）"
+                    )
+                delta = -raw_val
+                amount = raw_val
+                new_bal = round(max(0.0, old_bal + delta), 2)
+            else:
+                # adjust: raw_val represents target new balance
+                new_bal = raw_val
+                delta = round(new_bal - old_bal, 2)
+                amount = abs(delta)
+
+            conn.execute(
+                "UPDATE savings_accounts SET balance = ?, updated_at = ? WHERE id = ?",
+                (new_bal, now_str, acc_id),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO savings_records (
+                    account_id, tx_type, amount, delta, balance_after,
+                    category, tx_date, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (acc_id, tx_type, amount, delta, new_bal, category, tx_date, notes, now_str),
+            )
+            rec = conn.execute(
+                """
+                SELECT r.*, a.name AS account_name, a.currency AS currency
+                FROM savings_records r
+                JOIN savings_accounts a ON a.id = r.account_id
+                WHERE r.id = ?
+                """,
+                (cur.lastrowid,),
+            ).fetchone()
+            return dict(rec)
+
+    def transfer_savings(self, data: dict, tz: datetime.timezone) -> dict:
+        from_id = int(data.get("from_account_id") or 0)
+        to_id = int(data.get("to_account_id") or 0)
+        if not from_id or not to_id or from_id == to_id:
+            raise ValueError("请选择两个不同的转出与转入账户")
+
+        try:
+            out_amount = round(float(data.get("amount") or 0.0), 2)
+        except ValueError as e:
+            raise ValueError("划转金额必须是有效数字") from e
+        if out_amount <= 0:
+            raise ValueError("划转金额必须大于 0")
+
+        today = datetime.datetime.now(tz=tz).date()
+        tx_date = parse_date_safe(str(data.get("tx_date") or today.isoformat()), today).isoformat()
+        user_notes = str(data.get("notes") or "").strip()
+        now_str = self._now_iso(tz)
+        fx = self.get_fx_settings()["fx_rates_to_cny"]
+
+        with self._lock, self._connect() as conn:
+            from_acc = conn.execute("SELECT * FROM savings_accounts WHERE id = ?", (from_id,)).fetchone()
+            to_acc = conn.execute("SELECT * FROM savings_accounts WHERE id = ?", (to_id,)).fetchone()
+            if not from_acc or not to_acc:
+                raise ValueError("转出或转入账户不存在")
+
+            if out_amount > float(from_acc["balance"]) + 1e-6:
+                raise ValueError(
+                    f"转出账户「{from_acc['name']}」余额不足（当前: {from_acc['balance']:.2f} {from_acc['currency']}）"
+                )
+
+            if data.get("to_amount") is not None and str(data.get("to_amount")).strip() != "":
+                in_amount = round(float(data["to_amount"]), 2)
+                if in_amount <= 0:
+                    raise ValueError("转入到账金额必须大于 0")
+            else:
+                in_amount = self._convert_currency(out_amount, from_acc["currency"], to_acc["currency"], fx)
+
+            new_from_bal = round(max(0.0, float(from_acc["balance"]) - out_amount), 2)
+            new_to_bal = round(float(to_acc["balance"]) + in_amount, 2)
+
+            conn.execute(
+                "UPDATE savings_accounts SET balance = ?, updated_at = ? WHERE id = ?",
+                (new_from_bal, now_str, from_id),
+            )
+            conn.execute(
+                "UPDATE savings_accounts SET balance = ?, updated_at = ? WHERE id = ?",
+                (new_to_bal, now_str, to_id),
+            )
+
+            out_note = f"转至「{to_acc['name']}」" + (f" · {user_notes}" if user_notes else "")
+            in_note = f"由「{from_acc['name']}」转入" + (f" · {user_notes}" if user_notes else "")
+
+            conn.execute(
+                """
+                INSERT INTO savings_records (
+                    account_id, tx_type, amount, delta, balance_after,
+                    category, tx_date, notes, created_at
+                ) VALUES (?, 'transfer_out', ?, ?, ?, '账户互转', ?, ?, ?)
+                """,
+                (from_id, out_amount, -out_amount, new_from_bal, tx_date, out_note, now_str),
+            )
+            conn.execute(
+                """
+                INSERT INTO savings_records (
+                    account_id, tx_type, amount, delta, balance_after,
+                    category, tx_date, notes, created_at
+                ) VALUES (?, 'transfer_in', ?, ?, ?, '账户互转', ?, ?, ?)
+                """,
+                (to_id, in_amount, in_amount, new_to_bal, tx_date, in_note, now_str),
+            )
+
+        return {
+            "from_account": from_acc["name"],
+            "to_account": to_acc["name"],
+            "out_amount": out_amount,
+            "in_amount": in_amount,
+        }
+
+    def delete_savings_record(self, record_id: int, revert_balance: bool = True, tz: Optional[datetime.timezone] = None) -> bool:
+        if tz is None:
+            tz = datetime.timezone.utc
+        now_str = self._now_iso(tz)
+        with self._lock, self._connect() as conn:
+            rec = conn.execute("SELECT * FROM savings_records WHERE id = ?", (record_id,)).fetchone()
+            if not rec:
+                return False
+            if revert_balance:
+                acc = conn.execute(
+                    "SELECT balance FROM savings_accounts WHERE id = ?", (rec["account_id"],)
+                ).fetchone()
+                if acc:
+                    restored = round(max(0.0, float(acc["balance"]) - float(rec["delta"])), 2)
+                    conn.execute(
+                        "UPDATE savings_accounts SET balance = ?, updated_at = ? WHERE id = ?",
+                        (restored, now_str, rec["account_id"]),
+                    )
+            cur = conn.execute("DELETE FROM savings_records WHERE id = ?", (record_id,))
+            return cur.rowcount > 0
+
+    # -------- Savings Goals --------
+
+    def list_savings_goals(self) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM savings_goals ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def create_savings_goal(self, data: dict, tz: datetime.timezone) -> dict:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValueError("攒钱目标名称不能为空")
+        try:
+            target_amount = round(float(data.get("target_amount") or 0.0), 2)
+        except ValueError as e:
+            raise ValueError("目标金额必须是有效数字") from e
+        if target_amount <= 0:
+            raise ValueError("目标金额必须大于 0")
+
+        currency = str(data.get("currency") or "CNY").strip().upper() or "CNY"
+        link_mode = str(data.get("link_mode") or "all").strip()
+        if link_mode not in ("all", "account", "manual"):
+            link_mode = "all"
+
+        linked_account_id = None
+        if link_mode == "account" and data.get("linked_account_id"):
+            linked_account_id = int(data["linked_account_id"])
+
+        try:
+            manual_amount = round(max(0.0, float(data.get("manual_amount") or 0.0)), 2)
+        except ValueError:
+            manual_amount = 0.0
+
+        d_raw = str(data.get("deadline") or "").strip()
+        deadline = parse_date_safe(d_raw, datetime.datetime.now(tz=tz).date()).isoformat() if d_raw else ""
+        notes = str(data.get("notes") or "").strip()
+        now_str = self._now_iso(tz)
+
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO savings_goals (
+                    name, target_amount, currency, link_mode, linked_account_id,
+                    manual_amount, deadline, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name,
+                    target_amount,
+                    currency,
+                    link_mode,
+                    linked_account_id,
+                    manual_amount,
+                    deadline,
+                    notes,
+                    now_str,
+                    now_str,
+                ),
+            )
+            row = conn.execute("SELECT * FROM savings_goals WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def update_savings_goal(self, goal_id: int, data: dict, tz: datetime.timezone) -> dict:
+        with self._lock, self._connect() as conn:
+            old = conn.execute("SELECT * FROM savings_goals WHERE id = ?", (goal_id,)).fetchone()
+            if not old:
+                raise ValueError("攒钱目标不存在")
+
+            name = str(data.get("name", old["name"])).strip()
+            if not name:
+                raise ValueError("攒钱目标名称不能为空")
+            target_amount = round(float(data.get("target_amount", old["target_amount"]) or 0.0), 2)
+            if target_amount <= 0:
+                raise ValueError("目标金额必须大于 0")
+
+            currency = str(data.get("currency", old["currency"])).strip().upper() or "CNY"
+            link_mode = str(data.get("link_mode", old["link_mode"])).strip()
+            if link_mode not in ("all", "account", "manual"):
+                link_mode = "all"
+
+            linked_account_id = old["linked_account_id"]
+            if link_mode == "account":
+                if data.get("linked_account_id"):
+                    linked_account_id = int(data["linked_account_id"])
+            else:
+                linked_account_id = None
+
+            manual_amount = round(max(0.0, float(data.get("manual_amount", old["manual_amount"]) or 0.0)), 2)
+
+            if "deadline" in data:
+                d_raw = str(data.get("deadline") or "").strip()
+                deadline = (
+                    parse_date_safe(d_raw, datetime.datetime.now(tz=tz).date()).isoformat() if d_raw else ""
+                )
+            else:
+                deadline = old["deadline"]
+
+            notes = str(data.get("notes", old["notes"])).strip()
+            now_str = self._now_iso(tz)
+
+            conn.execute(
+                """
+                UPDATE savings_goals SET
+                    name = ?, target_amount = ?, currency = ?, link_mode = ?, linked_account_id = ?,
+                    manual_amount = ?, deadline = ?, notes = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name,
+                    target_amount,
+                    currency,
+                    link_mode,
+                    linked_account_id,
+                    manual_amount,
+                    deadline,
+                    notes,
+                    now_str,
+                    goal_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM savings_goals WHERE id = ?", (goal_id,)).fetchone()
+            return dict(row)
+
+    def delete_savings_goal(self, goal_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM savings_goals WHERE id = ?", (goal_id,))
+            return cur.rowcount > 0
+
+    # -------- Savings Comprehensive Dashboard & Analytics --------
+
+    def get_savings_dashboard(self, tz: datetime.timezone) -> dict:
+        fx_cfg = self.get_fx_settings()
+        primary = fx_cfg["primary_currency"]
+        rates = fx_cfg["fx_rates_to_cny"]
+        today = datetime.datetime.now(tz=tz).date()
+        cur_month = today.strftime("%Y-%m")
+        cur_year = today.strftime("%Y")
+
+        accounts_raw = self.list_savings_accounts()
+        acc_map = {a["id"]: a for a in accounts_raw}
+
+        total_net_worth = 0.0
+        total_all_balances = 0.0
+        annual_interest_total = 0.0
+        by_currency_map: dict[str, float] = {}
+        by_category_map: dict[str, float] = {}
+
+        enriched_accounts = []
+        for a in accounts_raw:
+            bal = round(float(a["balance"]), 2)
+            cur = a["currency"]
+            conv = self._convert_currency(bal, cur, primary, rates)
+            total_all_balances = round(total_all_balances + conv, 2)
+
+            rate_pct = float(a.get("interest_rate") or 0.0)
+            ann_native = round(bal * rate_pct / 100.0, 2)
+            ann_conv = self._convert_currency(ann_native, cur, primary, rates)
+
+            if a.get("include_in_total", 1):
+                total_net_worth = round(total_net_worth + conv, 2)
+                annual_interest_total = round(annual_interest_total + ann_conv, 2)
+                by_currency_map[cur] = round(by_currency_map.get(cur, 0.0) + bal, 2)
+                cat = a.get("category") or "其他"
+                by_category_map[cat] = round(by_category_map.get(cat, 0.0) + conv, 2)
+
+            days_to_maturity = None
+            if a.get("maturity_date"):
+                m_date = parse_date_safe(a["maturity_date"], today)
+                days_to_maturity = (m_date - today).days
+
+            enriched_accounts.append(
+                dict(
+                    a,
+                    converted_balance=conv,
+                    annual_interest_native=ann_native,
+                    days_to_maturity=days_to_maturity,
+                )
+            )
+
+        for ea in enriched_accounts:
+            if ea.get("include_in_total", 1) and total_net_worth > 0:
+                ea["share_pct"] = round(ea["converted_balance"] * 100.0 / total_net_worth, 1)
+            else:
+                ea["share_pct"] = 0.0
+
+        by_currency = [
+            {
+                "currency": c,
+                "balance": b,
+                "converted": self._convert_currency(b, c, primary, rates),
+            }
+            for c, b in sorted(
+                by_currency_map.items(),
+                key=lambda kv: self._convert_currency(kv[1], kv[0], primary, rates),
+                reverse=True,
+            )
+        ]
+
+        by_category = [
+            {
+                "category": cat,
+                "converted": val,
+                "pct": round(val * 100.0 / total_net_worth, 1) if total_net_worth > 0 else 0.0,
+            }
+            for cat, val in sorted(by_category_map.items(), key=lambda kv: kv[1], reverse=True)
+            if val > 0
+        ]
+
+        # Build last 6 months trend keys
+        trend_months = []
+        for offset in range(-5, 1):
+            m_date = add_months(today.replace(day=1), offset)
+            trend_months.append(m_date.strftime("%Y-%m"))
+        trend_map = {m: {"month": m, "label": f"{int(m.split('-')[1])}月", "deposit": 0.0, "withdraw": 0.0, "net": 0.0} for m in trend_months}
+
+        month_dep = 0.0
+        month_wit = 0.0
+        year_dep = 0.0
+        year_wit = 0.0
+
+        min_month_prefix = min(trend_months[0], f"{cur_year}-01")
+        with self._lock, self._connect() as conn:
+            tx_rows = conn.execute(
+                """
+                SELECT r.tx_type, r.amount, r.delta, r.category, r.tx_date, a.currency
+                FROM savings_records r
+                JOIN savings_accounts a ON a.id = r.account_id
+                WHERE r.tx_date >= ? AND r.tx_type IN ('deposit', 'withdraw', 'adjust')
+                """,
+                (f"{min_month_prefix}-01",),
+            ).fetchall()
+
+        for r in tx_rows:
+            t_type = r["tx_type"]
+            # Skip opening balance records from monthly "newly saved" flow so setup doesn't spike month 1
+            if t_type == "adjust" and r["category"] == "初始建账":
+                continue
+
+            ym = str(r["tx_date"])[:7]
+            yr = str(r["tx_date"])[:4]
+            cur = r["currency"]
+
+            dep_conv = 0.0
+            wit_conv = 0.0
+            if t_type == "deposit":
+                dep_conv = self._convert_currency(float(r["amount"]), cur, primary, rates)
+            elif t_type == "withdraw":
+                wit_conv = self._convert_currency(float(r["amount"]), cur, primary, rates)
+            elif t_type == "adjust":
+                d_val = float(r["delta"])
+                if d_val > 0:
+                    dep_conv = self._convert_currency(d_val, cur, primary, rates)
+                elif d_val < 0:
+                    wit_conv = self._convert_currency(abs(d_val), cur, primary, rates)
+
+            if ym == cur_month:
+                month_dep = round(month_dep + dep_conv, 2)
+                month_wit = round(month_wit + wit_conv, 2)
+            if yr == cur_year:
+                year_dep = round(year_dep + dep_conv, 2)
+                year_wit = round(year_wit + wit_conv, 2)
+            if ym in trend_map:
+                bucket = trend_map[ym]
+                bucket["deposit"] = round(bucket["deposit"] + dep_conv, 2)
+                bucket["withdraw"] = round(bucket["withdraw"] + wit_conv, 2)
+                bucket["net"] = round(bucket["deposit"] - bucket["withdraw"], 2)
+
+        # Enrich Goals
+        goals_raw = self.list_savings_goals()
+        enriched_goals = []
+        for g in goals_raw:
+            g_cur = g["currency"]
+            l_mode = g.get("link_mode") or "all"
+            linked_acc_name = ""
+
+            if l_mode == "all":
+                cur_amt = self._convert_currency(total_net_worth, primary, g_cur, rates)
+                linked_acc_name = "全部计入总资产账户"
+            elif l_mode == "account" and g.get("linked_account_id") in acc_map:
+                la = acc_map[g["linked_account_id"]]
+                cur_amt = self._convert_currency(float(la["balance"]), la["currency"], g_cur, rates)
+                linked_acc_name = la["name"]
+            else:
+                cur_amt = round(float(g.get("manual_amount") or 0.0), 2)
+                linked_acc_name = "手动打卡累计"
+
+            target = max(0.01, float(g["target_amount"]))
+            pct = round(cur_amt * 100.0 / target, 1)
+            rem = round(max(0.0, target - cur_amt), 2)
+
+            days_left = None
+            monthly_needed = None
+            daily_needed = None
+            if g.get("deadline"):
+                dl_date = parse_date_safe(g["deadline"], today)
+                days_left = (dl_date - today).days
+                if days_left > 0 and rem > 0:
+                    daily_needed = round(rem / days_left, 2)
+                    months_left = max(1.0, days_left / 30.4375)
+                    monthly_needed = round(rem / months_left, 2)
+
+            enriched_goals.append(
+                dict(
+                    g,
+                    current_amount=cur_amt,
+                    progress_pct=pct,
+                    remaining_amount=rem,
+                    is_completed=cur_amt >= target - 1e-6,
+                    days_left=days_left,
+                    monthly_needed=monthly_needed,
+                    daily_needed=daily_needed,
+                    linked_account_name=linked_acc_name,
+                )
+            )
+
+        return {
+            "primary_currency": primary,
+            "fx_rates_to_cny": rates,
+            "total_net_worth": total_net_worth,
+            "total_all_balances": total_all_balances,
+            "accounts_count": len(enriched_accounts),
+            "annual_interest": annual_interest_total,
+            "monthly_interest": round(annual_interest_total / 12.0, 2),
+            "this_month": {
+                "month": cur_month,
+                "deposit": month_dep,
+                "withdraw": month_wit,
+                "net": round(month_dep - month_wit, 2),
+            },
+            "this_year": {
+                "year": cur_year,
+                "deposit": year_dep,
+                "withdraw": year_wit,
+                "net": round(year_dep - year_wit, 2),
+            },
+            "by_currency": by_currency,
+            "by_category": by_category,
+            "monthly_trend": [trend_map[m] for m in trend_months],
+            "accounts": enriched_accounts,
+            "goals": enriched_goals,
+        }
+
     # ---------------- LOGS ----------------
 
     def add_log(self, kind: str, summary: str, status: str = "ok", tz: Optional[datetime.timezone] = None):
@@ -720,34 +1590,69 @@ class Database:
     # ---------------- BACKUP & RESTORE (MIGRATION) ----------------
 
     def export_data(self, tz: datetime.timezone, config_dict: Optional[dict] = None) -> dict:
+        with self._lock, self._connect() as conn:
+            all_records = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM savings_records ORDER BY id ASC").fetchall()
+            ]
         payload = {
             "app": "tele-memo-hub",
-            "version": "1.0",
+            "version": "2.0",
             "exported_at": self._now_iso(tz),
             "memos": self.list_memos(),
             "events": self.list_events(),
+            "savings_fx": self.get_fx_settings(),
+            "savings_accounts": self.list_savings_accounts(),
+            "savings_records": all_records,
+            "savings_goals": self.list_savings_goals(),
         }
         if config_dict:
             payload["config"] = config_dict
         return payload
 
     def import_data(self, payload: dict, tz: datetime.timezone, mode: str = "replace") -> dict:
-        if not isinstance(payload, dict) or ("memos" not in payload and "events" not in payload):
-            raise ValueError("无效的备份文件格式：缺少 memos 或 events 字段")
+        if not isinstance(payload, dict) or not any(
+            k in payload for k in ("memos", "events", "savings_accounts")
+        ):
+            raise ValueError("无效的备份文件格式：缺少 memos、events 或 savings_accounts 字段")
 
         memos = payload.get("memos") or []
         events = payload.get("events") or []
+        has_savings_in_payload = (
+            "savings_accounts" in payload or "savings_records" in payload or "savings_goals" in payload
+        )
+        s_accounts = payload.get("savings_accounts") or []
+        s_records = payload.get("savings_records") or []
+        s_goals = payload.get("savings_goals") or []
+
         if not isinstance(memos, list) or not isinstance(events, list):
             raise ValueError("备份文件中的 memos 或 events 格式不正确")
+
+        if isinstance(payload.get("savings_fx"), dict):
+            fx_in = payload["savings_fx"]
+            try:
+                self.update_fx_settings(
+                    fx_in.get("primary_currency", "CNY"),
+                    fx_in.get("fx_rates_to_cny"),
+                )
+            except Exception:
+                pass
 
         now_str = self._now_iso(tz)
         memo_count = 0
         event_count = 0
+        savings_acc_count = 0
+        savings_rec_count = 0
+        savings_goal_count = 0
 
         with self._lock, self._connect() as conn:
             if mode == "replace":
                 conn.execute("DELETE FROM memos")
                 conn.execute("DELETE FROM events")
+                if has_savings_in_payload:
+                    conn.execute("DELETE FROM savings_records")
+                    conn.execute("DELETE FROM savings_goals")
+                    conn.execute("DELETE FROM savings_accounts")
 
             for m in memos:
                 if not isinstance(m, dict):
@@ -822,7 +1727,99 @@ class Database:
                 )
                 event_count += 1
 
-        return {"memos_imported": memo_count, "events_imported": event_count, "mode": mode}
+            if has_savings_in_payload:
+                acc_id_map: dict[int, int] = {}
+                for sa in s_accounts:
+                    if not isinstance(sa, dict) or not str(sa.get("name") or "").strip():
+                        continue
+                    old_id = sa.get("id")
+                    cur = conn.execute(
+                        """
+                        INSERT INTO savings_accounts (
+                            name, category, currency, balance, interest_rate,
+                            maturity_date, include_in_total, notes, sort_order, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(sa.get("name")).strip(),
+                            str(sa.get("category") or "银行定期").strip(),
+                            str(sa.get("currency") or "CNY").strip().upper(),
+                            round(float(sa.get("balance") or 0.0), 2),
+                            round(float(sa.get("interest_rate") or 0.0), 4),
+                            str(sa.get("maturity_date") or "").strip(),
+                            1 if sa.get("include_in_total", 1) else 0,
+                            str(sa.get("notes") or "").strip(),
+                            int(sa.get("sort_order") or 0),
+                            str(sa.get("created_at") or now_str),
+                            str(sa.get("updated_at") or now_str),
+                        ),
+                    )
+                    if old_id is not None:
+                        acc_id_map[int(old_id)] = cur.lastrowid
+                    savings_acc_count += 1
+
+                for sr in s_records:
+                    if not isinstance(sr, dict):
+                        continue
+                    mapped_acc = acc_id_map.get(int(sr.get("account_id") or -1))
+                    if not mapped_acc:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO savings_records (
+                            account_id, tx_type, amount, delta, balance_after,
+                            category, tx_date, notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mapped_acc,
+                            str(sr.get("tx_type") or "deposit").strip(),
+                            round(float(sr.get("amount") or 0.0), 2),
+                            round(float(sr.get("delta") or 0.0), 2),
+                            round(float(sr.get("balance_after") or 0.0), 2),
+                            str(sr.get("category") or "工资结余").strip(),
+                            str(sr.get("tx_date") or now_str[:10]).strip(),
+                            str(sr.get("notes") or "").strip(),
+                            str(sr.get("created_at") or now_str),
+                        ),
+                    )
+                    savings_rec_count += 1
+
+                for sg in s_goals:
+                    if not isinstance(sg, dict) or not str(sg.get("name") or "").strip():
+                        continue
+                    old_linked = sg.get("linked_account_id")
+                    new_linked = acc_id_map.get(int(old_linked)) if old_linked else None
+                    conn.execute(
+                        """
+                        INSERT INTO savings_goals (
+                            name, target_amount, currency, link_mode, linked_account_id,
+                            manual_amount, deadline, notes, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(sg.get("name")).strip(),
+                            round(float(sg.get("target_amount") or 0.0), 2),
+                            str(sg.get("currency") or "CNY").strip().upper(),
+                            str(sg.get("link_mode") or "all").strip(),
+                            new_linked,
+                            round(float(sg.get("manual_amount") or 0.0), 2),
+                            str(sg.get("deadline") or "").strip(),
+                            str(sg.get("notes") or "").strip(),
+                            str(sg.get("created_at") or now_str),
+                            str(sg.get("updated_at") or now_str),
+                        ),
+                    )
+                    savings_goal_count += 1
+
+        return {
+            "memos_imported": memo_count,
+            "events_imported": event_count,
+            "savings_accounts_imported": savings_acc_count,
+            "savings_records_imported": savings_rec_count,
+            "savings_goals_imported": savings_goal_count,
+            "mode": mode,
+        }
 
 
 db = Database()

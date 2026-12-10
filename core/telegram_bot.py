@@ -315,6 +315,70 @@ class TelegramEngine:
         tag = "测试提醒" if is_test else "事件提醒"
         self.db.add_log("event", f"{tag}已推送：{ev['name']}", "ok", tz=tz)
 
+    def format_savings_summary(self) -> str:
+        tz = self.cfg.get_timezone()
+        dash = self.db.get_savings_dashboard(tz=tz)
+        p_cur = dash["primary_currency"]
+        sym = CURRENCY_SYMBOLS.get(p_cur, f"{p_cur} ")
+
+        lines = [
+            "💰 <b>我的存款金库总览</b>",
+            "━━━━━━━━━━━━━━",
+            f"🏦 总存款净值：<b>{sym}{dash['total_net_worth']:,.2f}</b> ({p_cur})",
+        ]
+
+        if len(dash["by_currency"]) > 1:
+            cur_parts = []
+            for item in dash["by_currency"]:
+                c_sym = CURRENCY_SYMBOLS.get(item["currency"], "")
+                cur_parts.append(f"{c_sym}{item['balance']:,.2f} {item['currency']}")
+            lines.append("🌐 分币种：" + " ｜ ".join(cur_parts))
+
+        m_net = dash["this_month"]["net"]
+        y_net = dash["this_year"]["net"]
+        m_sign = "+" if m_net >= 0 else ""
+        y_sign = "+" if y_net >= 0 else ""
+        lines.append(f"📈 本月净存入：<b>{m_sign}{sym}{m_net:,.2f}</b>")
+        lines.append(f"📅 本年净存入：<b>{y_sign}{sym}{y_net:,.2f}</b>")
+        if dash["annual_interest"] > 0:
+            lines.append(
+                f"🌱 预计年化利息：{sym}{dash['annual_interest']:,.2f}/年（约 {sym}{dash['monthly_interest']:,.2f}/月）"
+            )
+
+        if dash["accounts"]:
+            lines.append("\n🗂 <b>账户余额明细：</b>")
+            for acc in dash["accounts"][:15]:
+                a_sym = CURRENCY_SYMBOLS.get(acc["currency"], "")
+                excl = " <i>(不计总计)</i>" if not acc.get("include_in_total", 1) else ""
+                lines.append(
+                    f"• <b>{html.escape(acc['name'])}</b> [{html.escape(acc['category'])}]："
+                    f"<code>{a_sym}{float(acc['balance']):,.2f}</code> {acc['currency']}{excl}"
+                )
+        else:
+            lines.append("\n📭 暂未创建存款账户（可在网页添加，或直接发 <code>/save +1000 工资</code> 自动建账）")
+
+        if dash["goals"]:
+            lines.append("\n🎯 <b>攒钱目标进度：</b>")
+            for g in dash["goals"][:8]:
+                g_sym = CURRENCY_SYMBOLS.get(g["currency"], "")
+                pct = max(0.0, float(g["progress_pct"]))
+                filled = max(0, min(10, int(round(pct / 10.0))))
+                bar = "█" * filled + "░" * (10 - filled)
+                done_icon = "✅" if g["is_completed"] else "🏃"
+                lines.append(
+                    f"{done_icon} <b>{html.escape(g['name'])}</b>\n"
+                    f"   <code>[{bar}]</code> <b>{pct:.1f}%</b> "
+                    f"({g_sym}{g['current_amount']:,.0f} / {g_sym}{g['target_amount']:,.0f})"
+                )
+
+        lines.extend(
+            [
+                "━━━━━━━━━━━━━━",
+                "💡 快捷记账：<code>/save +2000 工资</code> ｜ <code>/save -300 支取</code> ｜ <code>/save =50000 @账户名 校准</code>",
+            ]
+        )
+        return "\n".join(lines)
+
     def send_backup_to_telegram(self) -> dict:
         tz = self.cfg.get_timezone()
         target = self.cfg.get("TELEGRAM_CHAT_ID", "").strip()
@@ -324,9 +388,12 @@ class TelegramEngine:
         ts_str = datetime.datetime.now(tz=tz).strftime("%Y%m%d-%H%M%S")
         filename = f"tele-memo-backup-{ts_str}.json"
         content_bytes = json.dumps(backup_data, ensure_ascii=False, indent=2).encode("utf-8")
+        s_acc_len = len(backup_data.get("savings_accounts") or [])
+        s_rec_len = len(backup_data.get("savings_records") or [])
         caption = (
             f"📦 TeleMemo 数据备份 ({ts_str})\n"
             f"📝 便签：{len(backup_data['memos'])} 条 ｜ 🔔 事件：{len(backup_data['events'])} 个\n"
+            f"💰 存款账户：{s_acc_len} 个（流水 {s_rec_len} 笔）\n"
             f"💡 换服务器后，直接把此文件发回给机器人并附言 /restore 即可一键恢复！"
         )
         res = self.send_document(target, filename, content_bytes, caption=caption)
@@ -374,14 +441,17 @@ class TelegramEngine:
                     stats = self.db.import_data(payload, tz=tz, mode="replace")
                     self.db.add_log(
                         "restore",
-                        f"通过 Telegram 恢复数据：{stats['memos_imported']} 便签, {stats['events_imported']} 事件",
+                        f"通过 Telegram 恢复数据：{stats['memos_imported']} 便签, {stats['events_imported']} 事件, "
+                        f"{stats.get('savings_accounts_imported', 0)} 存款账户",
                         "ok",
                         tz=tz,
                     )
                     self.send_message(
                         "✅ <b>数据一键替换恢复成功！</b>\n"
                         f"📌 已恢复便签：<b>{stats['memos_imported']}</b> 条\n"
-                        f"🔔 已恢复事件：<b>{stats['events_imported']}</b> 个",
+                        f"🔔 已恢复事件：<b>{stats['events_imported']}</b> 个\n"
+                        f"💰 已恢复存款账户：<b>{stats.get('savings_accounts_imported', 0)}</b> 个"
+                        f"（流水 <b>{stats.get('savings_records_imported', 0)}</b> 笔）",
                         chat_id=chat_id,
                     )
                 except Exception as e:
@@ -397,16 +467,101 @@ class TelegramEngine:
         # Commands
         if lower_text in ("/start", "/help", "帮助"):
             help_msg = (
-                "👋 <b>欢迎使用 TeleMemo 随身便签与事件管家</b>\n"
+                "👋 <b>欢迎使用 TeleMemo 随身便签·事件·存款管家</b>\n"
                 "━━━━━━━━━━━━━━\n"
                 "🔹 <b>查询便签</b>：直接发送便签的 <b>UID</b>（例如发送 <code>wifi</code>），立即返回便签内容！\n"
                 "🔹 /list — 查看所有已保存便签的 UID 列表\n"
                 "🔹 /events — 查看所有事件、费用及下次提醒时间\n"
+                "🔹 /money — 查看总存款净值、各账户余额与攒钱目标进度\n"
+                "🔹 <code>/save +金额 备注</code> — 快捷记一笔存款（支持 <code>+存入</code> / <code>-支取</code> / <code>=校准余额</code>，可用 <code>@账户名</code> 指定账户）\n"
                 "🔹 <code>/add UID 内容</code> — 在聊天窗快速新增或更新便签\n"
                 "🔹 /backup — 导出完整备份 JSON 文件到当前对话\n"
                 "🔹 <b>一键迁移恢复</b>：将备份 <code>.json</code> 文件发送给我（附言 <code>/restore</code>）即可一键替换恢复数据！"
             )
             self.send_message(help_msg, chat_id=chat_id)
+            return
+
+        if lower_text in ("/money", "money", "/savings", "存款", "资产", "金库", "/save"):
+            self.send_message(self.format_savings_summary(), chat_id=chat_id)
+            return
+
+        if lower_text.startswith("/save "):
+            raw_args = text[6:].strip()
+            tokens = raw_args.split()
+            if not tokens:
+                self.send_message(self.format_savings_summary(), chat_id=chat_id)
+                return
+
+            amt_tok = tokens[0]
+            acc_name = ""
+            note_parts = []
+            for tok in tokens[1:]:
+                if tok.startswith("@") and len(tok) > 1 and not acc_name:
+                    acc_name = tok[1:]
+                else:
+                    note_parts.append(tok)
+
+            try:
+                if amt_tok.startswith("="):
+                    tx_type = "adjust"
+                    val = float(amt_tok[1:])
+                elif amt_tok.startswith("-"):
+                    tx_type = "withdraw"
+                    val = abs(float(amt_tok[1:]))
+                elif amt_tok.startswith("+"):
+                    tx_type = "deposit"
+                    val = float(amt_tok[1:])
+                else:
+                    tx_type = "deposit"
+                    val = float(amt_tok)
+
+                acc = self.db.get_or_create_default_savings_account(tz=tz, account_name=acc_name)
+                note_str = " ".join(note_parts).strip()
+                cat_label = {
+                    "deposit": "Telegram快捷存入",
+                    "withdraw": "Telegram快捷支取",
+                    "adjust": "Telegram余额校准",
+                }[tx_type]
+                rec = self.db.create_savings_record(
+                    {
+                        "account_id": acc["id"],
+                        "tx_type": tx_type,
+                        "amount": val,
+                        "category": note_str[:18] if note_str else cat_label,
+                        "notes": note_str,
+                    },
+                    tz=tz,
+                )
+                dash = self.db.get_savings_dashboard(tz=tz)
+                a_sym = CURRENCY_SYMBOLS.get(rec["currency"], "")
+                p_sym = CURRENCY_SYMBOLS.get(dash["primary_currency"], "")
+                action_title = {"deposit": "➕ 存入成功", "withdraw": "➖ 支取成功", "adjust": "⚖️ 余额已校准"}[tx_type]
+                delta_sign = "+" if rec["delta"] >= 0 else ""
+                self.db.add_log(
+                    "savings",
+                    f"Telegram {action_title}: {rec['account_name']} ({delta_sign}{rec['delta']:.2f} {rec['currency']})",
+                    "ok",
+                    tz=tz,
+                )
+                self.send_message(
+                    f"✅ <b>{action_title}！</b>\n"
+                    f"🏦 账户：<b>{html.escape(rec['account_name'])}</b>\n"
+                    f"💵 本笔变动：<b>{delta_sign}{a_sym}{rec['delta']:,.2f}</b> {rec['currency']}\n"
+                    f"💳 该账户最新余额：<b>{a_sym}{rec['balance_after']:,.2f}</b> {rec['currency']}\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"💰 当前总存款净值：<b>{p_sym}{dash['total_net_worth']:,.2f}</b> ({dash['primary_currency']})",
+                    chat_id=chat_id,
+                )
+            except Exception as e:
+                self.send_message(
+                    f"❌ 记账失败：{html.escape(str(e))}\n"
+                    "💡 示例：\n"
+                    "• 存入：<code>/save +2000 发工资</code>\n"
+                    "• 指定账户：<code>/save +5000 @招行定期 年终奖</code>\n"
+                    "• 支取：<code>/save -300 应急消费</code>\n"
+                    "• 校准余额：<code>/save =52000 @余额宝 收益对齐</code>",
+                    chat_id=chat_id,
+                )
             return
 
         if lower_text in ("/list", "list", "列表", "便签"):
@@ -598,6 +753,7 @@ class TelegramEngine:
                             "commands": [
                                 {"command": "list", "description": "查看所有便签 UID 列表"},
                                 {"command": "events", "description": "查看所有事件与下次提醒"},
+                                {"command": "money", "description": "查看总存款、账户明细与攒钱目标"},
                                 {"command": "backup", "description": "导出完整备份文件到聊天窗"},
                                 {"command": "help", "description": "使用说明与快捷指令"},
                             ]

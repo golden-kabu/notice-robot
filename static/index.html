@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#2563eb" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <title>TeleMemo — 随身便签与事件提醒管家</title>
+  <title>TeleMemo — 随身便签 · 周期事件 · 存款金库管家</title>
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="stylesheet" href="/static/style.css" />
@@ -35,7 +35,7 @@
         <img src="/static/icon.svg" alt="logo" class="brand-icon" />
         <div>
           <h1 class="brand-title">TeleMemo</h1>
-          <span class="brand-sub">随身便签 · 周期事件机器人</span>
+          <span class="brand-sub">随身便签 · 周期事件 · 存款金库</span>
         </div>
       </div>
 
@@ -61,6 +61,10 @@
       <button class="tab-btn" data-tab="events" type="button">
         <span>🔔 事件提醒</span>
         <span class="badge" id="badge-events">0</span>
+      </button>
+      <button class="tab-btn" data-tab="savings" type="button">
+        <span>💰 存款金库</span>
+        <span class="badge" id="badge-savings">0</span>
       </button>
       <button class="tab-btn" data-tab="settings" type="button">
         <span>🚀 迁移与设置</span>
@@ -179,6 +183,114 @@
 
       <!-- 事件列表 -->
       <div id="event-list" class="event-list"></div>
+    </section>
+
+    <!-- ==================== TAB 2.5: 存款金库 ==================== -->
+    <section id="tab-savings" class="tab-panel hidden">
+      <!-- 顶部全景资产总览 Hero 卡片 -->
+      <div class="card wealth-hero-card">
+        <div class="wealth-hero-top">
+          <div>
+            <div class="wealth-label-row">
+              <span class="wealth-label">🏦 总存款净值</span>
+              <span class="tag tag-green" id="sav-primary-cur-tag">CNY</span>
+              <button type="button" id="btn-toggle-privacy" class="mini-action-btn" title="隐藏或显示具体金额">
+                👁 隐藏金额
+              </button>
+              <button type="button" id="btn-open-fx" class="mini-action-btn" title="设置主折算币种与多币种参考汇率">
+                💱 币种/汇率
+              </button>
+            </div>
+            <div class="wealth-total-value" id="sav-total-worth">¥0.00</div>
+            <div class="wealth-currency-strip" id="sav-currency-strip">暂无多币种资产明细</div>
+          </div>
+
+          <div class="wealth-actions">
+            <button type="button" id="btn-sav-deposit" class="btn btn-primary">➕ 存一笔 / 记账</button>
+            <button type="button" id="btn-sav-transfer" class="btn btn-outline">🔄 账户互转</button>
+            <button type="button" id="btn-sav-new-acc" class="btn btn-outline">🏦 新增账户</button>
+            <button type="button" id="btn-sav-push-tg" class="btn btn-ghost" title="发送存款总览报表到我的 Telegram">
+              ✈️ 发到TG
+            </button>
+          </div>
+        </div>
+
+        <!-- 核心存款指标 4 宫格 -->
+        <div class="wealth-kpi-grid">
+          <div class="kpi-box">
+            <span class="kpi-title">📈 本月净存入</span>
+            <strong class="kpi-num" id="sav-month-net">¥0.00</strong>
+            <small class="kpi-sub" id="sav-month-detail">存入 0.00 · 支取 0.00</small>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-title">📅 本年累计净存入</span>
+            <strong class="kpi-num" id="sav-year-net">¥0.00</strong>
+            <small class="kpi-sub" id="sav-year-detail">存入 0.00 · 支取 0.00</small>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-title">🌱 预计年化被动利息</span>
+            <strong class="kpi-num accent-num" id="sav-annual-interest">¥0.00</strong>
+            <small class="kpi-sub" id="sav-monthly-interest">约 ¥0.00 / 月</small>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-title">🧩 资金分布结构</span>
+            <div id="sav-alloc-bar" class="alloc-bar"></div>
+            <small class="kpi-sub" id="sav-alloc-legend">添加账户后自动生成占比</small>
+          </div>
+        </div>
+      </div>
+
+      <!-- 中部两栏：近 6 个月趋势图 + 攒钱目标 -->
+      <div class="savings-mid-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>📊 近 6 个月净攒钱趋势</h2>
+            <span class="opt">不含初始建账与内部互转</span>
+          </div>
+          <div id="sav-trend-chart" class="trend-chart"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>🎯 攒钱目标与心愿单</h2>
+            <button type="button" id="btn-sav-new-goal" class="btn btn-outline btn-sm">➕ 新增目标</button>
+          </div>
+          <div id="sav-goal-list" class="goal-list"></div>
+        </div>
+      </div>
+
+      <!-- 存款账户/渠道列表 -->
+      <div class="section-head">
+        <h2>🏦 我的存款账户 / 资金渠道</h2>
+        <button type="button" id="btn-sav-new-acc-2" class="btn btn-outline btn-sm">➕ 添加存款账户</button>
+      </div>
+      <div id="sav-account-grid" class="account-grid"></div>
+
+      <!-- 存取流水账本明细 -->
+      <div class="card" style="margin-top: 22px;">
+        <div class="card-header">
+          <h2>🧾 存取与变动流水明细</h2>
+          <button type="button" id="btn-sav-deposit-2" class="btn btn-primary btn-sm">➕ 记一笔流水</button>
+        </div>
+
+        <div class="ledger-filters">
+          <select id="sav-filter-acc">
+            <option value="">全部账户</option>
+          </select>
+          <select id="sav-filter-type">
+            <option value="">全部类型</option>
+            <option value="deposit">➕ 存入攒钱</option>
+            <option value="withdraw">➖ 支取动用</option>
+            <option value="adjust">⚖️ 余额校准</option>
+            <option value="transfer_in">🔄 转入</option>
+            <option value="transfer_out">🔄 转出</option>
+          </select>
+          <input type="month" id="sav-filter-month" title="按月份筛选" />
+          <input type="search" id="sav-filter-q" placeholder="搜索分类标签或备注..." />
+        </div>
+
+        <div id="sav-record-list" class="record-list"></div>
+      </div>
     </section>
 
     <!-- ==================== TAB 3: 迁移与设置 ==================== -->
@@ -441,6 +553,324 @@
           <div class="btn-group">
             <button type="button" id="ev-cancel-btn" class="btn btn-ghost">取消</button>
             <button type="submit" class="btn btn-primary">💾 保存事件</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 存款弹窗 1: 新增/编辑存款账户 ==================== -->
+  <div id="savings-account-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="sav-acc-modal-title">🏦 添加存款账户</h2>
+        <button type="button" class="icon-btn" data-close-modal="savings-account-modal">✕</button>
+      </div>
+      <form id="sav-acc-form">
+        <input type="hidden" id="sav-acc-id" value="" />
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-acc-name">账户/渠道名称 <span class="req">*</span></label>
+            <input type="text" id="sav-acc-name" placeholder="例如: 招行三年定期 / 支付宝余额宝 / 美元定存" required />
+          </div>
+          <div class="form-group">
+            <label for="sav-acc-cat">账户类型</label>
+            <select id="sav-acc-cat">
+              <option value="银行定期">🏦 银行定期 / 存单</option>
+              <option value="活期/余额宝">💧 活期 / 货币基金(余额宝等)</option>
+              <option value="理财/基金">📈 稳健理财 / 基金股票</option>
+              <option value="外币/海外">🌍 外币 / 海外账户</option>
+              <option value="现金/备用金">💵 现金 / 应急备用金</option>
+              <option value="加密资产">🪙 加密资产 (USDT等)</option>
+              <option value="公积金/社保">🏠 公积金 / 专项储蓄</option>
+              <option value="其他">📦 其他渠道</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-acc-balance" id="sav-acc-bal-label">当前账户余额 <span class="req">*</span></label>
+            <input type="number" id="sav-acc-balance" step="0.01" min="0" value="0" required />
+          </div>
+          <div class="form-group">
+            <label for="sav-acc-currency">币种</label>
+            <select id="sav-acc-currency">
+              <option value="CNY">CNY (人民币 ¥)</option>
+              <option value="USD">USD (美元 $)</option>
+              <option value="HKD">HKD (港币 HK$)</option>
+              <option value="USDT">USDT (泰达币)</option>
+              <option value="EUR">EUR (欧元 €)</option>
+              <option value="GBP">GBP (英镑 £)</option>
+              <option value="JPY">JPY (日元 ¥)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-acc-rate">参考年化利率 (%) <span class="opt">(选填，自动算被动利息)</span></label>
+            <input type="number" id="sav-acc-rate" step="0.01" min="0" max="100" placeholder="例如: 2.15" />
+          </div>
+          <div class="form-group">
+            <label for="sav-acc-maturity">定期到期日 <span class="opt">(选填，到期可一键转提醒事件)</span></label>
+            <input type="date" id="sav-acc-maturity" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="sav-acc-notes">备注信息 <span class="opt">(选填，如卡号尾号、托管行、计息说明)</span></label>
+          <input type="text" id="sav-acc-notes" placeholder="例如: 尾号 8866，自动转存" />
+        </div>
+
+        <div class="modal-footer">
+          <label class="checkbox-label">
+            <input type="checkbox" id="sav-acc-include" checked />
+            <span>计入总存款净值</span>
+          </label>
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" data-close-modal="savings-account-modal">取消</button>
+            <button type="submit" class="btn btn-primary">💾 保存账户</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 存款弹窗 2: 记一笔存取 / 校准余额 ==================== -->
+  <div id="savings-tx-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="sav-tx-modal-title">➕ 记一笔存款流水</h2>
+        <button type="button" class="icon-btn" data-close-modal="savings-tx-modal">✕</button>
+      </div>
+      <form id="sav-tx-form">
+        <div class="tx-type-switcher">
+          <label class="tx-type-opt">
+            <input type="radio" name="sav-tx-type" value="deposit" checked />
+            <span>➕ 存入攒钱</span>
+          </label>
+          <label class="tx-type-opt">
+            <input type="radio" name="sav-tx-type" value="withdraw" />
+            <span>➖ 支取动用</span>
+          </label>
+          <label class="tx-type-opt">
+            <input type="radio" name="sav-tx-type" value="adjust" />
+            <span>⚖️ 校准最新余额</span>
+          </label>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-tx-acc">操作账户 <span class="req">*</span></label>
+            <select id="sav-tx-acc" required></select>
+          </div>
+          <div class="form-group">
+            <label for="sav-tx-date">记录日期 <span class="req">*</span></label>
+            <input type="date" id="sav-tx-date" required />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="sav-tx-amount" id="sav-tx-amt-label">本次存入金额 <span class="req">*</span></label>
+          <input type="number" id="sav-tx-amount" step="0.01" min="0" placeholder="输入金额..." required />
+          <small class="help-text" id="sav-tx-bal-hint"></small>
+        </div>
+
+        <div class="form-group">
+          <label for="sav-tx-cat">来源 / 用途分类</label>
+          <input type="text" id="sav-tx-cat" placeholder="例如: 工资结余" />
+          <div class="quick-tags" id="sav-quick-cats"></div>
+        </div>
+
+        <div class="form-group">
+          <label for="sav-tx-notes">备注说明 <span class="opt">(选填)</span></label>
+          <input type="text" id="sav-tx-notes" placeholder="例如: 12月发薪定存" />
+        </div>
+
+        <div class="modal-footer" style="justify-content: flex-end;">
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" data-close-modal="savings-tx-modal">取消</button>
+            <button type="submit" class="btn btn-primary">💾 确认记账</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 存款弹窗 3: 账户间资金互转 ==================== -->
+  <div id="savings-transfer-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>🔄 账户资金互转（活期转定期 / 换汇划转）</h2>
+        <button type="button" class="icon-btn" data-close-modal="savings-transfer-modal">✕</button>
+      </div>
+      <form id="sav-transfer-form">
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-tr-from">转出账户 <span class="req">*</span></label>
+            <select id="sav-tr-from" required></select>
+          </div>
+          <div class="form-group">
+            <label for="sav-tr-to">转入账户 <span class="req">*</span></label>
+            <select id="sav-tr-to" required></select>
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-tr-amount">转出扣减金额 <span class="req">*</span></label>
+            <input type="number" id="sav-tr-amount" step="0.01" min="0.01" placeholder="输入转出金额" required />
+          </div>
+          <div class="form-group">
+            <label for="sav-tr-to-amount">转入到账金额 <span class="opt">(同币种可留空，跨币种可填实际到账)</span></label>
+            <input type="number" id="sav-tr-to-amount" step="0.01" min="0.01" placeholder="留空按参考汇率自动计算" />
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-tr-date">划转日期</label>
+            <input type="date" id="sav-tr-date" required />
+          </div>
+          <div class="form-group">
+            <label for="sav-tr-notes">备注 <span class="opt">(选填)</span></label>
+            <input type="text" id="sav-tr-notes" placeholder="例如: 活期攒满转入一年定期" />
+          </div>
+        </div>
+
+        <div class="schedule-preview">
+          💡 内部互转不会计入「本月存入/支取」，避免活期转定期时虚增月度收支统计。
+        </div>
+
+        <div class="modal-footer" style="justify-content: flex-end; margin-top: 14px;">
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" data-close-modal="savings-transfer-modal">取消</button>
+            <button type="submit" class="btn btn-primary">🔄 确认划转</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 存款弹窗 4: 攒钱目标设置 ==================== -->
+  <div id="savings-goal-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="sav-goal-modal-title">🎯 设置攒钱目标</h2>
+        <button type="button" class="icon-btn" data-close-modal="savings-goal-modal">✕</button>
+      </div>
+      <form id="sav-goal-form">
+        <input type="hidden" id="sav-goal-id" value="" />
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-goal-name">目标名称 <span class="req">*</span></label>
+            <input type="text" id="sav-goal-name" placeholder="例如: 第一个 10 万存款 / 旅行心愿金" required />
+          </div>
+          <div class="form-group">
+            <label for="sav-goal-target">目标金额 <span class="req">*</span></label>
+            <div class="inline-inputs">
+              <input type="number" id="sav-goal-target" step="0.01" min="1" placeholder="100000" style="flex:1;" required />
+              <select id="sav-goal-currency" style="width: 110px;">
+                <option value="CNY">CNY (¥)</option>
+                <option value="USD">USD ($)</option>
+                <option value="HKD">HKD (HK$)</option>
+                <option value="USDT">USDT</option>
+                <option value="EUR">EUR (€)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-goal-mode">当前进度关联方式</label>
+            <select id="sav-goal-mode">
+              <option value="all">🔗 自动关联全部总存款净值（每次存钱自动涨进度）</option>
+              <option value="account">🏦 绑定某个专属存款账户余额</option>
+              <option value="manual">✍️ 独立手动输入已攒金额</option>
+            </select>
+          </div>
+          <div class="form-group hidden" id="sav-goal-acc-box">
+            <label for="sav-goal-acc">选择绑定的专属账户</label>
+            <select id="sav-goal-acc"></select>
+          </div>
+          <div class="form-group hidden" id="sav-goal-manual-box">
+            <label for="sav-goal-manual">当前已攒金额</label>
+            <input type="number" id="sav-goal-manual" step="0.01" min="0" value="0" />
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="sav-goal-deadline">期望达成日期 <span class="opt">(选填，自动算每月需存多少)</span></label>
+            <input type="date" id="sav-goal-deadline" />
+          </div>
+          <div class="form-group">
+            <label for="sav-goal-notes">激励备注 <span class="opt">(选填)</span></label>
+            <input type="text" id="sav-goal-notes" placeholder="例如: 积少成多，财务自由第一步" />
+          </div>
+        </div>
+
+        <div class="modal-footer" style="justify-content: flex-end;">
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" data-close-modal="savings-goal-modal">取消</button>
+            <button type="submit" class="btn btn-primary">💾 保存目标</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 存款弹窗 5: 主币种与多币种参考汇率 ==================== -->
+  <div id="savings-fx-modal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 500px;">
+      <div class="modal-header">
+        <h2>💱 主折算币种与参考汇率</h2>
+        <button type="button" class="icon-btn" data-close-modal="savings-fx-modal">✕</button>
+      </div>
+      <form id="sav-fx-form">
+        <div class="form-group">
+          <label for="sav-fx-primary">总资产主展示币种</label>
+          <select id="sav-fx-primary">
+            <option value="CNY">CNY (人民币 ¥)</option>
+            <option value="USD">USD (美元 $)</option>
+            <option value="HKD">HKD (港币 HK$)</option>
+            <option value="USDT">USDT</option>
+            <option value="EUR">EUR (欧元 €)</option>
+          </select>
+        </div>
+        <p class="muted" style="font-size: 0.82rem; margin-bottom: 10px;">各外币兑人民币 (1 外币 = ? CNY) 参考折算汇率：</p>
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="fx-USD">USD (美元 → CNY)</label>
+            <input type="number" id="fx-USD" step="0.0001" min="0.0001" required />
+          </div>
+          <div class="form-group">
+            <label for="fx-USDT">USDT (USDT → CNY)</label>
+            <input type="number" id="fx-USDT" step="0.0001" min="0.0001" required />
+          </div>
+          <div class="form-group">
+            <label for="fx-HKD">HKD (港币 → CNY)</label>
+            <input type="number" id="fx-HKD" step="0.0001" min="0.0001" required />
+          </div>
+          <div class="form-group">
+            <label for="fx-EUR">EUR (欧元 → CNY)</label>
+            <input type="number" id="fx-EUR" step="0.0001" min="0.0001" required />
+          </div>
+          <div class="form-group">
+            <label for="fx-GBP">GBP (英镑 → CNY)</label>
+            <input type="number" id="fx-GBP" step="0.0001" min="0.0001" required />
+          </div>
+          <div class="form-group">
+            <label for="fx-JPY">JPY (日元 → CNY)</label>
+            <input type="number" id="fx-JPY" step="0.0001" min="0.0001" required />
+          </div>
+        </div>
+        <div class="modal-footer" style="justify-content: flex-end;">
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" data-close-modal="savings-fx-modal">取消</button>
+            <button type="submit" class="btn btn-primary">💾 保存汇率设置</button>
           </div>
         </div>
       </form>

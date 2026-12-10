@@ -177,6 +177,7 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 events = [enrich_event(e, tz) for e in db.list_events()]
                 active_events = [e for e in events if e["enabled"]]
                 soon_events = [e for e in active_events if 0 <= e["days_left"] <= 7]
+                s_dash = db.get_savings_dashboard(tz=tz)
                 now_local = datetime.datetime.now(tz=tz)
                 self._send_json(
                     200,
@@ -187,6 +188,9 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                             "events_total": len(events),
                             "events_active": len(active_events),
                             "events_due_soon": len(soon_events),
+                            "savings_net_worth": s_dash["total_net_worth"],
+                            "savings_currency": s_dash["primary_currency"],
+                            "savings_accounts": s_dash["accounts_count"],
                         },
                         "server_time": now_local.strftime("%Y-%m-%d %H:%M"),
                         "tz_offset": config.get_tz_offset_hours(),
@@ -194,6 +198,24 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                         "logs": db.list_logs(limit=20),
                     },
                 )
+                return
+
+            if path == "/api/savings/dashboard":
+                self._send_json(200, {"ok": True, "dashboard": db.get_savings_dashboard(tz=tz)})
+                return
+
+            if path == "/api/savings/records":
+                acc_raw = (qs.get("account_id") or [""])[0].strip()
+                acc_id = int(acc_raw) if acc_raw.isdigit() else None
+                tx_type = (qs.get("tx_type") or [""])[0]
+                month = (qs.get("month") or [""])[0]
+                q = (qs.get("q") or [""])[0]
+                lim_raw = (qs.get("limit") or ["150"])[0]
+                lim = int(lim_raw) if lim_raw.isdigit() else 150
+                records = db.list_savings_records(
+                    account_id=acc_id, tx_type=tx_type, month=month, search=q, limit=lim
+                )
+                self._send_json(200, {"ok": True, "records": records})
                 return
 
             if path == "/api/memos":
@@ -338,6 +360,42 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            # ---------------- SAVINGS ENDPOINTS ----------------
+
+            if path == "/api/savings/accounts":
+                acc = db.create_savings_account(body, tz=tz)
+                self._send_json(201, {"ok": True, "account": acc})
+                return
+
+            if path == "/api/savings/records":
+                rec = db.create_savings_record(body, tz=tz)
+                self._send_json(201, {"ok": True, "record": rec})
+                return
+
+            if path == "/api/savings/transfer":
+                res = db.transfer_savings(body, tz=tz)
+                self._send_json(200, {"ok": True, "transfer": res, "message": "账户资金划转成功！"})
+                return
+
+            if path == "/api/savings/goals":
+                goal = db.create_savings_goal(body, tz=tz)
+                self._send_json(201, {"ok": True, "goal": goal})
+                return
+
+            if path == "/api/savings/fx":
+                fx = db.update_fx_settings(
+                    body.get("primary_currency", "CNY"),
+                    body.get("fx_rates_to_cny"),
+                )
+                self._send_json(200, {"ok": True, "fx": fx, "message": "主币种与参考汇率已更新"})
+                return
+
+            if path == "/api/savings/push":
+                bot_engine.send_message(bot_engine.format_savings_summary())
+                db.add_log("savings", "网页端推送存款总览报表到 Telegram", "ok", tz=tz)
+                self._send_json(200, {"ok": True, "message": "存款金库总览已发送到你的 Telegram！"})
+                return
+
             # Update Settings
             if path == "/api/settings":
                 updates = {}
@@ -423,9 +481,10 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                         tz = config.get_timezone()
 
                 stats = db.import_data(payload, tz=tz, mode=mode)
+                s_acc_n = stats.get("savings_accounts_imported", 0)
                 db.add_log(
                     "restore",
-                    f"网页导入备份 ({mode})：{stats['memos_imported']} 便签, {stats['events_imported']} 事件",
+                    f"网页导入备份 ({mode})：{stats['memos_imported']} 便签, {stats['events_imported']} 事件, {s_acc_n} 存款账户",
                     "ok",
                     tz=tz,
                 )
@@ -436,7 +495,10 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "stats": stats,
                         "auth_token": make_auth_token(new_pwd) if new_pwd else "",
-                        "message": f"成功恢复 {stats['memos_imported']} 条便签与 {stats['events_imported']} 个事件！",
+                        "message": (
+                            f"成功恢复 {stats['memos_imported']} 条便签、{stats['events_imported']} 个事件"
+                            + (f"、{s_acc_n} 个存款账户！" if s_acc_n else "！")
+                        ),
                     },
                 )
                 return
@@ -473,6 +535,18 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "event": enrich_event(ev, tz)})
                 return
 
+            m_sacc = re.fullmatch(r"/api/savings/accounts/(\d+)", path)
+            if m_sacc:
+                acc = db.update_savings_account(int(m_sacc.group(1)), body, tz=tz)
+                self._send_json(200, {"ok": True, "account": acc})
+                return
+
+            m_sgoal = re.fullmatch(r"/api/savings/goals/(\d+)", path)
+            if m_sgoal:
+                goal = db.update_savings_goal(int(m_sgoal.group(1)), body, tz=tz)
+                self._send_json(200, {"ok": True, "goal": goal})
+                return
+
             self._send_json(404, {"ok": False, "error": "未知 PUT 接口"})
         except ValueError as ve:
             self._send_json(400, {"ok": False, "error": str(ve)})
@@ -490,6 +564,7 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            tz = config.get_timezone()
             m_memo = re.fullmatch(r"/api/memos/(\d+)", path)
             if m_memo:
                 deleted = db.delete_memo(int(m_memo.group(1)))
@@ -499,6 +574,25 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
             m_ev = re.fullmatch(r"/api/events/(\d+)", path)
             if m_ev:
                 deleted = db.delete_event(int(m_ev.group(1)))
+                self._send_json(200, {"ok": deleted})
+                return
+
+            m_sacc = re.fullmatch(r"/api/savings/accounts/(\d+)", path)
+            if m_sacc:
+                deleted = db.delete_savings_account(int(m_sacc.group(1)))
+                self._send_json(200, {"ok": deleted})
+                return
+
+            m_srec = re.fullmatch(r"/api/savings/records/(\d+)", path)
+            if m_srec:
+                revert = (qs.get("revert") or ["1"])[0] != "0"
+                deleted = db.delete_savings_record(int(m_srec.group(1)), revert_balance=revert, tz=tz)
+                self._send_json(200, {"ok": deleted})
+                return
+
+            m_sgoal = re.fullmatch(r"/api/savings/goals/(\d+)", path)
+            if m_sgoal:
+                deleted = db.delete_savings_goal(int(m_sgoal.group(1)))
                 self._send_json(200, {"ok": deleted})
                 return
 
@@ -555,7 +649,8 @@ def cli_restore(backup_path: str):
             config.update(updates)
     stats = db.import_data(payload, tz=config.get_timezone(), mode="replace")
     print(
-        f"✅ 备份一键替换成功！已恢复 {stats['memos_imported']} 条便签、{stats['events_imported']} 个事件。"
+        f"✅ 备份一键替换成功！已恢复 {stats['memos_imported']} 条便签、"
+        f"{stats['events_imported']} 个事件、{stats.get('savings_accounts_imported', 0)} 个存款账户。"
     )
 
 
