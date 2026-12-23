@@ -93,3 +93,35 @@ bash deploy.sh --restore ./tele-memo-backup.json
 | `/backup` | 立即生成并发送最新 `.json` 完整备份文件到聊天窗 |
 | 发送 `.json` 备份文件 | 自动一键替换恢复全部便签与事件数据 |
 | `/help` | 查看指令帮助 |
+
+---
+
+## 🛡️ 多机器人内核级沙箱隔离部署 (`fleet.sh`) + NodeSeek 双向传话机器人
+
+针对 **512MB 内存 / 5GB 硬盘** 等轻量 VPS（如 Evoxt `VM-0.5`），本项目提供比 Docker 更轻量且同等级内核隔离的 **`fleet.sh`** 编排器：
+- **零守护进程开销**：避免 Docker 引擎占用 ~130MB 内存与 ~1.5GB 镜像空间，单机器人仅占 ~18MB 内存，512MB 小鸡可轻松隔离运行 10+ 个机器人。
+- **Linux 内核级隔离**：每个机器人分配独立系统用户 `bot_<名称>`、`ProtectSystem=strict` 全盘只读、`ProtectHome=yes` 隐藏 `/root`、专属 `0700` 数据沙箱 `/var/lib/bot-fleet/<名称>` 以及 Cgroups v2 内存上限硬锁。
+
+### 一键部署多个隔离机器人
+```bash
+# 1. 初始化主机底座（自动配置 512MB Swap 与 40MB 系统日志上限）
+bash fleet.sh init
+
+# 2. 在独立沙箱 bot_memorobot 中部署 MemoRobot
+TELEGRAM_BOT_TOKEN="你的MemoToken" TELEGRAM_CHAT_ID="你的账号ID" WEB_PASSWORD="网页密码" bash fleet.sh deploy memorobot
+
+# 3. 在独立沙箱 bot_nodeseek 中部署 NodeSeek 简介双向传话机器人
+RELAY_BOT_TOKEN="在BotFather新建的传话BotToken" OWNER_CHAT_ID="你的账号ID" bash fleet.sh deploy nodeseek
+
+# 4. 查看服务器内存/磁盘余量与所有隔离机器人状态
+bash fleet.sh status
+
+# 5. 后续接入第 3、第 4 个任意 Python 机器人到独立沙箱
+bash fleet.sh create mybot3 /path/to/mybot3 bot.py
+```
+
+### 📡 NodeSeek 双向传话机器人 (`nodeseek_relay/bot.py`) 特性与指令
+- **推荐挂在 NodeSeek 签名档的链接**：`https://t.me/<你的传话bot用户名>?start=nodeseek`（自动标记 `#nodeseek` 访客来源）。
+- **首次算术按钮人机验证**：彻底拦截全网扫号广告 Bot，真人点一下永久放行（可发 `/verify off` 关闭）。
+- **无视隐私限制 100% 可靠回信**：支持文字、截图图片、文件、贴纸、语音双向转发；主人**长按引用回复**即可回信，也可点击卡片下方 `💬 连聊` 开启免引用连续对话（发 `/unlock` 退出）。
+- **常用主人指令**：`/stats`（访客统计）、`/welcome 新欢迎语`、`/dnd 离线自动回复`（`/dnd off` 关闭）、引用发 `/ban` 拉黑、`/unban ID`、`/blocklist`、`/kwadd 关键词 自动答复`、`/backup` 一键备份。

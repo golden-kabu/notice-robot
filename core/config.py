@@ -4,8 +4,8 @@ import threading
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-ENV_PATH = BASE_DIR / ".env"
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = Path(os.environ["BOT_DATA_DIR"]) if os.environ.get("BOT_DATA_DIR") else (BASE_DIR / "data")
+ENV_PATH = Path(os.environ["BOT_ENV_FILE"]) if os.environ.get("BOT_ENV_FILE") else (BASE_DIR / ".env")
 DB_PATH = DATA_DIR / "hub.db"
 
 
