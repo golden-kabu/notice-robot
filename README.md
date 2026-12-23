@@ -113,12 +113,22 @@ TELEGRAM_BOT_TOKEN="你的MemoToken" TELEGRAM_CHAT_ID="你的账号ID" WEB_PASSW
 # 3. 在独立沙箱 bot_nodeseek 中部署 NodeSeek 简介双向传话机器人
 RELAY_BOT_TOKEN="在BotFather新建的传话BotToken" OWNER_CHAT_ID="你的账号ID" bash fleet.sh deploy nodeseek
 
-# 4. 查看服务器内存/磁盘余量与所有隔离机器人状态
+# 4. 在独立沙箱 bot_vpsprobe 中部署 TeleProbe 多 VPS 探针监控墙 + 异常告警机器人 (默认端口 8081)
+PROBE_BOT_TOKEN="在BotFather新建的探针BotToken" OWNER_CHAT_ID="你的账号ID" ADMIN_PASSWORD="管理密码" bash fleet.sh deploy vpsprobe
+
+# 5. 查看服务器内存/磁盘余量与所有隔离机器人状态
 bash fleet.sh status
 
-# 5. 后续接入第 3、第 4 个任意 Python 机器人到独立沙箱
-bash fleet.sh create mybot3 /path/to/mybot3 bot.py
+# 6. 后续接入更多任意 Python 机器人到独立沙箱
+bash fleet.sh create mybot4 /path/to/mybot4 bot.py
 ```
+
+### 🖥️ TeleProbe 多 VPS 探针监控墙 + 异常告警机器人 (`vps_probe/`)
+- **极低资源占用**：主控端仅占 ~22MB 内存，被控小鸡 Agent 零依赖且仅占 **< 8MB 内存**。
+- **双模式监控**：
+  1. **Agent 深度探针**：在面板点击「📋 安装探针」复制一行 `curl ... | bash` 到任意 Linux 小鸡即可上报 CPU、内存、Swap、硬盘、实时上下行网速、月度累计流量及在线时长（本机默认自动监控无需安装）。
+  2. **免安装 TCP / HTTP 主动拨测**：填目标 IP+端口（如 SSH `22`）或网址即可监控存活与毫秒级延迟。
+- **智能防抖 Telegram 告警**：支持节点离线、恢复在线（附带总断线时长）、CPU 持续高负载、内存不足、硬盘告警、**月度流量超额预警**；支持在网页或发 `/mute 30` 一键开启维护静默，发 `/status` 随时查看所有小鸡卡片。
 
 ### 📡 NodeSeek 双向传话机器人 (`nodeseek_relay/bot.py`) 特性与指令
 - **推荐挂在 NodeSeek 签名档的链接**：`https://t.me/<你的传话bot用户名>?start=nodeseek`（自动标记 `#nodeseek` 访客来源）。

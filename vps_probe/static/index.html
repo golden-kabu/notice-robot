@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1e40af" />
+  <title>TeleProbe — VPS 实时探针监控面板</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- 私密模式或管理员登录弹窗 -->
+  <div id="login-modal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 390px; text-align: center;">
+      <img src="/static/icon.svg" alt="TeleProbe" style="width: 52px; height: 52px; margin-bottom: 10px;" />
+      <h2 id="login-title">管理员身份验证</h2>
+      <p class="muted" style="font-size: 0.85rem; margin: 6px 0 16px;">输入探针管理密码以添加节点或修改告警设置</p>
+      <form id="login-form">
+        <input type="password" id="login-pwd" placeholder="输入管理密码..." required />
+        <div class="btn-wrap" style="justify-content: center; margin-top: 14px;">
+          <button type="button" id="login-cancel-btn" class="btn btn-ghost">取消</button>
+          <button type="submit" class="btn btn-primary">解锁管理</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 顶部栏 -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <img src="/static/icon.svg" alt="logo" class="brand-icon" />
+        <div>
+          <h1 class="brand-title">TeleProbe</h1>
+          <span class="brand-sub" id="live-clock">VPS 实时状态与流量监控墙 · 5s 自动刷新</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="mute-badge" class="tag tag-warn hidden">🔕 告警静默中</span>
+        <button type="button" id="btn-add-node" class="btn btn-primary btn-sm">➕ 添加小鸡</button>
+        <button type="button" id="btn-settings" class="btn btn-outline btn-sm">⚙️ 告警与设置</button>
+        <button type="button" id="btn-admin-auth" class="icon-btn" title="管理员登录/状态">🔒</button>
+        <button type="button" id="btn-theme" class="icon-btn" title="切换深浅色主题">🌙</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- 顶部全网状态汇总 -->
+    <section class="summary-grid">
+      <div class="sum-card">
+        <span class="sum-label">🖥 监控服务器总数</span>
+        <strong class="sum-val" id="sum-total">0</strong>
+      </div>
+      <div class="sum-card ok">
+        <span class="sum-label">🟢 正常在线</span>
+        <strong class="sum-val" id="sum-online">0</strong>
+      </div>
+      <div class="sum-card err">
+        <span class="sum-label">🔴 离线 / 异常</span>
+        <strong class="sum-val" id="sum-offline">0</strong>
+      </div>
+      <div class="sum-card net">
+        <span class="sum-label">🚀 全网实时总吞吐</span>
+        <strong class="sum-val speed-val" id="sum-bandwidth">↓ 0 B/s ｜ ↑ 0 B/s</strong>
+        <small class="muted" id="sum-traffic">月累计总流量: ↓ 0.00 GB / ↑ 0.00 GB</small>
+      </div>
+    </section>
+
+    <!-- 筛选与搜索栏 -->
+    <div class="toolbar">
+      <div class="filter-pills" id="status-filters">
+        <button type="button" class="pill active" data-filter="all">全部节点</button>
+        <button type="button" class="pill" data-filter="online">🟢 在线</button>
+        <button type="button" class="pill" data-filter="offline">🔴 离线</button>
+      </div>
+      <input type="search" id="node-search" class="search-input" placeholder="搜索小鸡名称、地区、厂商或系统..." />
+    </div>
+
+    <!-- VPS 探针卡片网格 -->
+    <section id="node-grid" class="node-grid"></section>
+  </main>
+
+  <!-- ==================== 弹窗 1: 添加 / 编辑 VPS 节点 ==================== -->
+  <div id="node-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="node-modal-title">➕ 添加监控服务器</h2>
+        <button type="button" class="icon-btn" data-close="node-modal">✕</button>
+      </div>
+      <form id="node-form">
+        <input type="hidden" id="nd-id" value="" />
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="nd-name">服务器名称 <span class="req">*</span></label>
+            <input type="text" id="nd-name" placeholder="例如: 搬瓦工 CN2 GIA / DMIT HK" required />
+          </div>
+          <div class="form-group">
+            <label for="nd-region">地区旗帜 / 标签</label>
+            <input type="text" id="nd-region" placeholder="例如: 🇺🇸 LA / 🇭🇰 HK / 🇯🇵 JP / 🇸🇬 SG" value="🇺🇸 LA" />
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="nd-mode">探针检测方式</label>
+            <select id="nd-mode">
+              <option value="agent">📡 Agent 深度探针 (CPU/内存/硬盘/网速/月流量全监控)</option>
+              <option value="tcp">⚡ 免安装 TCP 端口存活与延迟检测 (如 SSH 22端口)</option>
+              <option value="http">🌐 免安装 HTTP/HTTPS 网页存活与延迟检测</option>
+              <option value="local">🏠 探针主控本机自检 (无需安装额外进程)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="nd-provider">商家 / 备注标签 <span class="opt">(选填)</span></label>
+            <input type="text" id="nd-provider" placeholder="例如: Evoxt / Bandwagon / RackNerd" />
+          </div>
+        </div>
+
+        <div class="form-row two-col" id="nd-target-box">
+          <div class="form-group">
+            <label for="nd-host" id="nd-host-label">目标 IP 或域名 <span class="opt">(Agent模式选填用于测延迟，TCP/HTTP必填)</span></label>
+            <input type="text" id="nd-host" placeholder="如 45.76.79.38 或 https://example.com" />
+          </div>
+          <div class="form-group">
+            <label for="nd-port">TCP 检测端口</label>
+            <input type="number" id="nd-port" min="1" max="65535" value="22" />
+          </div>
+        </div>
+
+        <div class="form-row three-col">
+          <div class="form-group">
+            <label for="nd-traffic-limit">月流量限额 (GB) <span class="opt">(0=不限)</span></label>
+            <input type="number" id="nd-traffic-limit" min="0" step="1" value="500" />
+          </div>
+          <div class="form-group">
+            <label for="nd-traffic-mode">流量计费口径</label>
+            <select id="nd-traffic-mode">
+              <option value="both">双向计费 (上传+下载)</option>
+              <option value="out">单向计费 (仅算上传出站)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="nd-reset-day">每月流量重置日</label>
+            <input type="number" id="nd-reset-day" min="1" max="31" value="1" />
+          </div>
+        </div>
+
+        <div class="form-row three-col">
+          <div class="form-group">
+            <label for="nd-price">资费标签 <span class="opt">(选填)</span></label>
+            <input type="text" id="nd-price" placeholder="如: $2.99/月 或 $11/年" />
+          </div>
+          <div class="form-group">
+            <label for="nd-expire">到期日期 <span class="opt">(选填)</span></label>
+            <input type="date" id="nd-expire" />
+          </div>
+          <div class="form-group">
+            <label for="nd-sort">排序权重 <span class="opt">(越小越靠前)</span></label>
+            <input type="number" id="nd-sort" value="0" />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <div class="btn-wrap">
+            <label class="checkbox-label">
+              <input type="checkbox" id="nd-alert" checked />
+              <span>🔔 开启此节点离线与资源异常 Telegram 告警</span>
+            </label>
+            <label class="checkbox-label hidden" id="nd-reset-traffic-wrap">
+              <input type="checkbox" id="nd-reset-traffic" />
+              <span>清零本月已计流量</span>
+            </label>
+          </div>
+          <div class="btn-wrap">
+            <button type="button" class="btn btn-ghost" data-close="node-modal">取消</button>
+            <button type="submit" class="btn btn-primary">💾 保存节点</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗 2: 一键安装探针命令 ==================== -->
+  <div id="install-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="inst-title">📋 被控小鸡一键接入命令</h2>
+        <button type="button" class="icon-btn" data-close="install-modal">✕</button>
+      </div>
+      <p class="muted" style="font-size: 0.86rem; margin-bottom: 12px;">
+        SSH 登录你的目标 Linux VPS（root 用户），复制粘贴下面这一行命令回车即可（零第三方依赖，内存占用 &lt; 8MB，自动开机自启）：
+      </p>
+      <div class="code-box" id="inst-cmd-text">加载中...</div>
+      <div class="btn-wrap" style="margin: 12px 0 18px;">
+        <button type="button" id="btn-copy-install" class="btn btn-primary">📋 一键复制安装命令</button>
+      </div>
+      <details>
+        <summary class="muted" style="cursor: pointer; font-size: 0.83rem;">查看被控端一键卸载命令</summary>
+        <div class="code-box" id="uninst-cmd-text" style="margin-top: 8px;"></div>
+      </details>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗 3: Telegram 告警与面板设置 ==================== -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 700px;">
+      <div class="modal-header">
+        <h2>⚙️ 探针告警阈值与 Telegram 机器人设置</h2>
+        <button type="button" class="icon-btn" data-close="settings-modal">✕</button>
+      </div>
+
+      <form id="settings-form">
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="st-bot-token">探针机器人 Token <span class="req">*</span></label>
+            <input type="password" id="st-bot-token" placeholder="@BotFather 新建的探针机器人 Token" />
+          </div>
+          <div class="form-group">
+            <label for="st-owner-id">接收告警的 Telegram ID <span class="req">*</span></label>
+            <input type="text" id="st-owner-id" placeholder="如 8300431826" />
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="st-public-url">主控面板公网地址 <span class="opt">(用于生成一键安装脚本地址)</span></label>
+            <input type="text" id="st-public-url" placeholder="例如: http://166.88.96.58:8081 (留空自动识别)" />
+          </div>
+          <div class="form-group">
+            <label for="st-public-view">探针看板浏览权限</label>
+            <select id="st-public-view">
+              <option value="1">🌐 公开只读探针墙（任何人可看状态，管理操作需密码）</option>
+              <option value="0">🔒 全站私密锁屏（打开网页必须先输管理密码）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="st-admin-pwd">更新管理员密码 <span class="opt">(留空保持原密码不变)</span></label>
+            <input type="password" id="st-admin-pwd" placeholder="输入新管理密码..." />
+          </div>
+          <div class="form-group">
+            <label for="st-offline-sec">心跳超时判定离线秒数</label>
+            <input type="number" id="st-offline-sec" min="25" max="3600" value="90" />
+          </div>
+        </div>
+
+        <div class="form-row four-col">
+          <div class="form-group">
+            <label for="st-cpu">CPU 告警 (%)</label>
+            <input type="number" id="st-cpu" min="50" max="100" value="90" />
+          </div>
+          <div class="form-group">
+            <label for="st-mem">内存告警 (%)</label>
+            <input type="number" id="st-mem" min="50" max="100" value="90" />
+          </div>
+          <div class="form-group">
+            <label for="st-disk">硬盘告警 (%)</label>
+            <input type="number" id="st-disk" min="50" max="100" value="88" />
+          </div>
+          <div class="form-group">
+            <label for="st-traffic">月流量预警 (%)</label>
+            <input type="number" id="st-traffic" min="50" max="100" value="85" />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <div class="btn-wrap">
+            <button type="button" id="btn-mute-30" class="btn btn-outline btn-sm">🔕 维护静默30分钟</button>
+            <button type="button" id="btn-unmute" class="btn btn-ghost btn-sm">🔔 恢复告警</button>
+            <button type="button" id="btn-test-tg" class="btn btn-outline btn-sm">📨 发送测试消息</button>
+          </div>
+          <div class="btn-wrap">
+            <button type="button" class="btn btn-ghost" data-close="settings-modal">关闭</button>
+            <button type="submit" class="btn btn-primary">💾 保存设置</button>
+          </div>
+        </div>
+      </form>
+
+      <div style="margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px;">
+        <h3 style="font-size: 0.94rem; margin-bottom: 8px;">📜 最近异常与恢复告警日志</h3>
+        <div id="alert-log-list" class="log-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-box" class="toast-box"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

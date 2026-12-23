@@ -48,11 +48,13 @@ sync_repo_code() {
   chmod 0711 "$FLEET_DATA_ROOT"
 
   # 同步只读运行源码到 /opt/bot-fleet/src（排除本地 .env / data / .git）
-  rm -rf "${FLEET_SRC_DIR}/core" "${FLEET_SRC_DIR}/static" "${FLEET_SRC_DIR}/nodeseek_relay"
+  rm -rf "${FLEET_SRC_DIR}/core" "${FLEET_SRC_DIR}/static" "${FLEET_SRC_DIR}/nodeseek_relay" "${FLEET_SRC_DIR}/vps_probe"
   cp -r "${REPO_DIR}/core" "${FLEET_SRC_DIR}/core"
   cp -r "${REPO_DIR}/static" "${FLEET_SRC_DIR}/static"
   cp -r "${REPO_DIR}/nodeseek_relay" "${FLEET_SRC_DIR}/nodeseek_relay"
+  cp -r "${REPO_DIR}/vps_probe" "${FLEET_SRC_DIR}/vps_probe"
   rm -rf "${FLEET_SRC_DIR}/nodeseek_relay/data" "${FLEET_SRC_DIR}/nodeseek_relay/.env"
+  rm -rf "${FLEET_SRC_DIR}/vps_probe/data" "${FLEET_SRC_DIR}/vps_probe/.env"
   cp "${REPO_DIR}/app.py" "${FLEET_SRC_DIR}/app.py"
   cp "${REPO_DIR}/.env.example" "${FLEET_SRC_DIR}/.env.example"
 
@@ -324,6 +326,78 @@ except Exception:
   echo "============================================================"
 }
 
+cmd_deploy_vpsprobe() {
+  ensure_python
+  sync_repo_code
+  create_isolated_user_and_dir "vpsprobe"
+
+  local data_dir="${FLEET_DATA_ROOT}/vpsprobe"
+  local env_file="${data_dir}/.env"
+  local sys_user="bot_vpsprobe"
+
+  if [ ! -f "$env_file" ]; then
+    echo "📡 配置 TeleProbe 多 VPS 实时探针面板 + Telegram 异常告警机器人"
+    [ -z "$PROBE_BOT_TOKEN" ] && read -r -p "请输入在 @BotFather 新建的探针机器人 Token: " PROBE_BOT_TOKEN
+    [ -z "$OWNER_CHAT_ID" ] && read -r -p "请输入接收告警的主人 Telegram ID [默认 8300431826]: " OWNER_CHAT_ID
+    [ -z "$ADMIN_PASSWORD" ] && read -r -p "请设置探针面板管理员密码 (必填推荐): " ADMIN_PASSWORD
+    OWNER_CHAT_ID="${OWNER_CHAT_ID:-8300431826}"
+    PORT="${PORT:-8081}"
+    PUBLIC_VIEW="${PUBLIC_VIEW:-1}"
+    TZ_OFFSET="${TZ_OFFSET:-8}"
+
+    cat >"$env_file" <<EOF
+PROBE_BOT_TOKEN=${PROBE_BOT_TOKEN}
+OWNER_CHAT_ID=${OWNER_CHAT_ID}
+HOST=0.0.0.0
+PORT=${PORT}
+ADMIN_PASSWORD=${ADMIN_PASSWORD}
+PUBLIC_VIEW=${PUBLIC_VIEW}
+PUBLIC_URL=${PUBLIC_URL:-}
+TZ_OFFSET=${TZ_OFFSET}
+TELEGRAM_PROXY=${TELEGRAM_PROXY:-}
+OFFLINE_SECONDS=90
+ALERT_CPU_PCT=90
+ALERT_MEM_PCT=90
+ALERT_DISK_PCT=88
+ALERT_TRAFFIC_PCT=85
+ALERT_COOLDOWN_MIN=30
+EOF
+  else
+    [ -n "$PROBE_BOT_TOKEN" ] && sed -i "s|^PROBE_BOT_TOKEN=.*|PROBE_BOT_TOKEN=${PROBE_BOT_TOKEN}|" "$env_file"
+    [ -n "$OWNER_CHAT_ID" ] && sed -i "s|^OWNER_CHAT_ID=.*|OWNER_CHAT_ID=${OWNER_CHAT_ID}|" "$env_file"
+    [ -n "$ADMIN_PASSWORD" ] && sed -i "s|^ADMIN_PASSWORD=.*|ADMIN_PASSWORD=${ADMIN_PASSWORD}|" "$env_file"
+    [ -n "$PORT" ] && sed -i "s|^PORT=.*|PORT=${PORT}|" "$env_file"
+  fi
+
+  chown -R "${sys_user}:${sys_user}" "$data_dir"
+  chmod 0600 "$env_file"
+
+  local py_bin
+  py_bin="$(command -v python3)"
+  write_sandbox_service \
+    "vpsprobe" \
+    "TeleProbe Multi-VPS Status Wall & Telegram Alert Bot" \
+    "${FLEET_SRC_DIR}" \
+    "${py_bin} ${FLEET_SRC_DIR}/vps_probe/app.py" \
+    "72M" \
+    "96M"
+
+  local port_val
+  port_val=$(grep -E '^PORT=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "8081")
+  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+    ufw allow "${port_val}/tcp" >/dev/null 2>&1 || true
+  fi
+
+  local ip_val
+  ip_val=$(hostname -I 2>/dev/null | awk '{print $1}')
+  echo "============================================================"
+  echo "✅ [bot-vpsprobe] VPS 探针面板与告警机器人已在第 3 个独立沙箱启动！(专属用户: bot_vpsprobe)"
+  echo "🌐 探针看板地址: http://${ip_val:-你的服务器IP}:${port_val:-8081}"
+  echo "📂 隔离数据目录: ${data_dir} (权限 0700，与前两个机器人物理隔离)"
+  echo "💡 打开探针网页点击「➕ 添加小鸡」，复制一行命令到你的其他 VPS 即可接入实时监控！"
+  echo "============================================================"
+}
+
 cmd_create_custom() {
   local raw_name="$1"
   local src_path="$2"
@@ -437,8 +511,10 @@ case "$ACTION" in
       cmd_deploy_memorobot "$@"
     elif [ "$TARGET" = "nodeseek" ]; then
       cmd_deploy_nodeseek "$@"
+    elif [ "$TARGET" = "vpsprobe" ]; then
+      cmd_deploy_vpsprobe "$@"
     else
-      echo "❌ 未知内置目标: ${TARGET}（可选: memorobot 或 nodeseek；自定义机器人请用 create）"
+      echo "❌ 未知内置目标: ${TARGET}（可选: memorobot / nodeseek / vpsprobe；自定义机器人请用 create）"
       exit 1
     fi
     ;;
@@ -472,9 +548,10 @@ case "$ACTION" in
   *)
     echo "TeleBot Fleet Manager — 多机器人内核沙箱管理工具"
     echo "  bash fleet.sh init                      # 初始化 512MB/5GB 主机优化底座 (Swap + 日志限额)"
-    echo "  bash fleet.sh deploy memorobot          # 在独立沙箱部署 MemoRobot (便签+事件+存款)"
-    echo "  bash fleet.sh deploy nodeseek           # 在独立沙箱部署 NodeSeek 简介双向传话机器人"
-    echo "  bash fleet.sh create <名> <目录> [py]   # 将第 3/4 个新机器人部署到独立隔离沙箱"
+    echo "  bash fleet.sh deploy memorobot          # 在沙箱 1 部署 MemoRobot (便签+事件+存款, 端口8080)"
+    echo "  bash fleet.sh deploy nodeseek           # 在沙箱 2 部署 NodeSeek 简介双向传话机器人"
+    echo "  bash fleet.sh deploy vpsprobe           # 在沙箱 3 部署 TeleProbe VPS 探针监控墙+告警Bot (端口8081)"
+    echo "  bash fleet.sh create <名> <目录> [py]   # 将更多新机器人部署到独立隔离沙箱"
     echo "  bash fleet.sh status                    # 查看内存/硬盘余量与所有隔离机器人状态"
     echo "  bash fleet.sh logs <名称>               # 查看指定机器人实时运行日志"
     echo "  bash fleet.sh update                    # 从 GitHub 拉取更新并重启所有隔离机器人"
