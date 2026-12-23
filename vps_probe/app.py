@@ -268,7 +268,27 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
 
             if path == "/api/nodes":
                 node = probe_db.create_node(body, tz=probe_config.get_timezone())
+                if node["probe_mode"] in ("tcp", "http") or node.get("target_host"):
+                    monitor_engine.trigger_async_check(node["id"])
                 self._send_json(201, {"ok": True, "node": node})
+                return
+
+            m_chk = re.fullmatch(r"/api/nodes/(\d+)/check", path)
+            if m_chk:
+                node = probe_db.get_node(int(m_chk.group(1)), include_secrets=True)
+                if not node:
+                    self._send_json(404, {"ok": False, "error": "节点不存在"})
+                    return
+                checked = monitor_engine.check_single_active_node(node, immediate=True) or node
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "is_online": bool(checked.get("is_online")),
+                        "ping_ms": checked.get("ping_ms", 0),
+                        "last_error": checked.get("last_error", ""),
+                    },
+                )
                 return
 
             if path == "/api/mute":
@@ -352,6 +372,8 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
             m_node = re.fullmatch(r"/api/nodes/(\d+)", parsed.path)
             if m_node:
                 node = probe_db.update_node(int(m_node.group(1)), body)
+                if node["probe_mode"] in ("tcp", "http") or node.get("target_host"):
+                    monitor_engine.trigger_async_check(node["id"])
                 self._send_json(200, {"ok": True, "node": node})
                 return
             self._send_json(404, {"ok": False, "error": "未知 PUT 接口"})

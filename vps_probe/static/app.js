@@ -177,13 +177,22 @@
     const todayMs = Date.now();
     box.innerHTML = list
       .map((n) => {
-        const neverSeen = !n.is_online && Number(n.last_seen_ts || 0) === 0;
-        const dotCls = n.is_online ? "on" : neverSeen ? "wait" : "off";
-        const statusBadge = n.is_online
-          ? `<span class="tag tag-ok">在线</span>`
-          : neverSeen
-          ? `<span class="tag tag-warn">待接入探针</span>`
-          : `<span class="tag tag-err">离线</span>`;
+        const isActiveMode = n.probe_mode === "tcp" || n.probe_mode === "http";
+        const neverChecked = !n.is_online && Number(n.last_check_ts || 0) === 0 && Number(n.last_seen_ts || 0) === 0;
+        const dotCls = n.is_online ? "on" : neverChecked ? "wait" : "off";
+        let statusBadge = "";
+        if (n.is_online) {
+          statusBadge = `<span class="tag tag-ok">在线</span>`;
+        } else if (isActiveMode) {
+          statusBadge = neverChecked
+            ? `<span class="tag tag-warn">⏳ 正在拨测...</span>`
+            : `<span class="tag tag-err">端口不通 / 离线</span>`;
+        } else {
+          statusBadge =
+            Number(n.last_seen_ts || 0) === 0
+              ? `<span class="tag tag-warn">待接入探针</span>`
+              : `<span class="tag tag-err">离线</span>`;
+        }
 
         let expireBadge = "";
         if (n.expire_date) {
@@ -193,12 +202,19 @@
         }
 
         let bodyHtml = "";
-        if (n.probe_mode === "tcp" || n.probe_mode === "http") {
+        if (isActiveMode) {
           bodyHtml = `
             <div class="vps-submeta">
               <span>🌐 模式：${n.probe_mode.toUpperCase()} 免安装主动拨测</span>
               <span>⚡ 响应延迟：<strong>${n.is_online ? `${n.ping_ms} ms` : "-"}</strong></span>
             </div>
+            ${
+              !n.is_online && n.last_error
+                ? `<div style="margin-top: 8px; padding: 7px 10px; border-radius: 7px; background: var(--err-soft); color: var(--err); font-size: 0.78rem; font-weight: 600;">❌ ${esc(
+                    n.last_error
+                  )}</div>`
+                : ""
+            }
           `;
         } else {
           const tLim = Number(n.traffic_limit_gb || 0);
@@ -258,6 +274,8 @@
               ${
                 n.probe_mode === "agent"
                   ? `<button type="button" class="btn btn-outline btn-sm" data-inst="${n.id}">📋 安装探针</button>`
+                  : isActiveMode
+                  ? `<button type="button" class="btn btn-outline btn-sm" data-check="${n.id}">⚡ 立即检测</button>`
                   : ""
               }
               <button type="button" class="btn btn-ghost btn-sm" data-edit="${n.id}">✏️</button>
@@ -267,7 +285,7 @@
           : "";
 
         return `
-          <article class="vps-card ${!n.is_online && !neverSeen ? "offline" : ""}">
+          <article class="vps-card ${!n.is_online && !neverChecked ? "offline" : ""}">
             <div>
               <div class="vps-head">
                 <div class="vps-title-wrap">
@@ -302,6 +320,50 @@
 
   // ---------------- MODALS & ACTIONS ----------------
 
+  function syncNodeModeForm() {
+    const mode = $("#nd-mode").value;
+    const tip = $("#nd-mode-tip");
+    const targetBox = $("#nd-target-box");
+    const portGroup = $("#nd-port-group");
+    const trafficBox = $("#nd-traffic-box");
+    const hostLabel = $("#nd-host-label");
+    const hostInput = $("#nd-host");
+
+    if (mode === "tcp") {
+      tip.textContent =
+        "⚡ 免安装 TCP 模式：无需去目标机器装任何脚本！只需填目标公网 IP（不要带 http://）和一个正在开启的 TCP 端口（如 SSH 默认 22，若改过 SSH 端口请填实际端口，或网站 80/443）。主控会每隔 25 秒检测存活与延迟。";
+      targetBox.classList.remove("hidden");
+      portGroup.classList.remove("hidden");
+      trafficBox.classList.add("hidden");
+      hostLabel.innerHTML = '目标服务器 IP 或域名 <span class="req">*</span>';
+      hostInput.placeholder = "例如: 45.76.79.38 (只填 IP 或域名)";
+      hostInput.required = true;
+    } else if (mode === "http") {
+      tip.textContent =
+        "🌐 免安装 HTTP 模式：无需装脚本！直接填写完整网址（如 https://nodeseek.com 或 http://45.76.79.38:8080），主控会自动访问该网页测存活与响应耗时。";
+      targetBox.classList.remove("hidden");
+      portGroup.classList.add("hidden");
+      trafficBox.classList.add("hidden");
+      hostLabel.innerHTML = '目标完整网址 (URL) <span class="req">*</span>';
+      hostInput.placeholder = "例如: https://example.com 或 http://1.2.3.4:8080";
+      hostInput.required = true;
+    } else if (mode === "local") {
+      tip.textContent = "🏠 本机自检模式：直接读取探针所在这台服务器自身的 CPU、内存、硬盘与流量，无需填 IP。";
+      targetBox.classList.add("hidden");
+      trafficBox.classList.remove("hidden");
+      hostInput.required = false;
+    } else {
+      tip.textContent =
+        "📡 Agent 深度探针模式：保存后会弹出「一行安装命令」，需要去目标小鸡 SSH 粘贴执行一次，才能上报 CPU/内存/硬盘/网速/月流量。下方 IP 可留空（填了则额外测延迟）。";
+      targetBox.classList.remove("hidden");
+      portGroup.classList.remove("hidden");
+      trafficBox.classList.remove("hidden");
+      hostLabel.innerHTML = '目标 IP 或域名 <span class="opt">(选填，填了可顺带测 TCP 延迟)</span>';
+      hostInput.placeholder = "可留空，或填如 45.76.79.38";
+      hostInput.required = false;
+    }
+  }
+
   function openNodeModal(node = null) {
     $("#node-form").reset();
     if (!node) {
@@ -333,6 +395,7 @@
       $("#nd-reset-traffic-wrap").classList.remove("hidden");
       $("#nd-reset-traffic").checked = false;
     }
+    syncNodeModeForm();
     $("#node-modal").classList.remove("hidden");
   }
 
@@ -439,6 +502,7 @@
 
     $("#btn-add-node").addEventListener("click", () => requireAdmin(() => openNodeModal(null)));
     $("#btn-settings").addEventListener("click", () => requireAdmin(openSettingsModal));
+    $("#nd-mode").addEventListener("change", syncNodeModeForm);
 
     $("#status-filters").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-filter]");
@@ -496,6 +560,25 @@
       const instBtn = e.target.closest("[data-inst]");
       if (instBtn) {
         showInstallModal(Number(instBtn.dataset.inst));
+        return;
+      }
+      const chkBtn = e.target.closest("[data-check]");
+      if (chkBtn) {
+        try {
+          chkBtn.disabled = true;
+          chkBtn.textContent = "⏳ 检测中...";
+          const res = await api(`/api/nodes/${chkBtn.dataset.check}/check`, { method: "POST" });
+          if (res.is_online) {
+            toast(`✅ 连接正常！响应延迟 ${res.ping_ms} ms`, "ok");
+          } else {
+            toast(`❌ ${res.last_error || "端口无法连接"}`, "err");
+          }
+          await refreshStatus();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          chkBtn.disabled = false;
+        }
         return;
       }
       const editBtn = e.target.closest("[data-edit]");

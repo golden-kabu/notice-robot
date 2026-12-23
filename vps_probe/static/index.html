@@ -118,18 +118,22 @@
           </div>
         </div>
 
+        <div id="nd-mode-tip" style="background: var(--primary-soft); color: var(--primary); padding: 9px 12px; border-radius: 8px; font-size: 0.82rem; margin-bottom: 12px; font-weight: 500;">
+          💡 Agent 模式：保存后会生成一行安装命令，去目标小鸡执行即可监控 CPU/内存/硬盘/网速/流量全指标。
+        </div>
+
         <div class="form-row two-col" id="nd-target-box">
           <div class="form-group">
-            <label for="nd-host" id="nd-host-label">目标 IP 或域名 <span class="opt">(Agent模式选填用于测延迟，TCP/HTTP必填)</span></label>
-            <input type="text" id="nd-host" placeholder="如 45.76.79.38 或 https://example.com" />
+            <label for="nd-host" id="nd-host-label">目标 IP 或域名 <span class="opt">(选填，填了可测 TCP 延迟)</span></label>
+            <input type="text" id="nd-host" placeholder="如 45.76.79.38" />
           </div>
-          <div class="form-group">
+          <div class="form-group" id="nd-port-group">
             <label for="nd-port">TCP 检测端口</label>
             <input type="number" id="nd-port" min="1" max="65535" value="22" />
           </div>
         </div>
 
-        <div class="form-row three-col">
+        <div class="form-row three-col" id="nd-traffic-box">
           <div class="form-group">
             <label for="nd-traffic-limit">月流量限额 (GB) <span class="opt">(0=不限)</span></label>
             <input type="number" id="nd-traffic-limit" min="0" step="1" value="500" />

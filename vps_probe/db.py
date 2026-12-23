@@ -208,6 +208,14 @@ class ProbeDB:
                 );
                 """
             )
+            # Non-destructive column migration for existing databases
+            existing_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            if "last_check_ts" not in existing_cols:
+                conn.execute("ALTER TABLE nodes ADD COLUMN last_check_ts INTEGER NOT NULL DEFAULT 0")
+            if "last_error" not in existing_cols:
+                conn.execute("ALTER TABLE nodes ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
             # Auto-seed "本机服务器 (Local Host)" on brand-new database so panel shows live metrics immediately!
             count = conn.execute("SELECT COUNT(*) AS c FROM nodes").fetchone()["c"]
             if count == 0:
@@ -559,7 +567,9 @@ class ProbeDB:
             updated["_recovered_from_ts"] = was_offline_since
             return updated
 
-    def record_active_check_result(self, node_id: int, ok: bool, latency_ms: float) -> Optional[dict]:
+    def record_active_check_result(
+        self, node_id: int, ok: bool, latency_ms: float, error_msg: str = "", immediate: bool = False
+    ) -> Optional[dict]:
         now_ts = int(time.time())
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
@@ -573,12 +583,14 @@ class ProbeDB:
                     UPDATE nodes SET
                         is_online = 1,
                         last_seen_ts = ?,
+                        last_check_ts = ?,
+                        last_error = '',
                         offline_since_ts = 0,
                         fail_streak = 0,
                         ping_ms = ?
                     WHERE id = ?
                     """,
-                    (now_ts, round(latency_ms, 1), node_id),
+                    (now_ts, now_ts, round(latency_ms, 1), node_id),
                 )
                 updated = dict(conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone())
                 updated["_recovered_from_ts"] = was_offline_since
@@ -587,8 +599,8 @@ class ProbeDB:
                 streak = int(row["fail_streak"] or 0) + 1
                 is_on = int(row["is_online"])
                 off_ts = was_offline_since
-                # Mark offline after 2 consecutive failed active checks (anti-flap)
-                if streak >= 2:
+                # Mark offline on first check if never seen before or manual check, else after 2 consecutive failures
+                if streak >= 2 or immediate or int(row["last_seen_ts"] or 0) == 0:
                     is_on = 0
                     if off_ts == 0:
                         off_ts = now_ts
@@ -596,15 +608,17 @@ class ProbeDB:
                     """
                     UPDATE nodes SET
                         is_online = ?,
+                        last_check_ts = ?,
+                        last_error = ?,
                         offline_since_ts = ?,
                         fail_streak = ?,
                         ping_ms = 0
                     WHERE id = ?
                     """,
-                    (is_on, off_ts, streak, node_id),
+                    (is_on, now_ts, str(error_msg or "连接失败")[:120], off_ts, streak, node_id),
                 )
                 updated = dict(conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone())
-                updated["_just_went_offline"] = (streak == 2 and was_offline_since == 0)
+                updated["_just_went_offline"] = (streak == 2 and int(row["last_seen_ts"] or 0) > 0)
                 return updated
 
     def save_node_alert_state(self, node_id: int, state_dict: dict, mark_offline_ts: Optional[int] = None):

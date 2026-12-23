@@ -198,34 +198,59 @@ class LocalHostCollector:
         }
 
 
-def measure_tcp_ping(host: str, port: int, timeout: float = 4.5) -> tuple[bool, float]:
+def measure_tcp_ping(host: str, port: int, timeout: float = 4.5) -> tuple[bool, float, str]:
+    clean_host = host.strip()
+    # Strip accidental http:// or https:// or :port if user pasted URL into TCP host field!
+    if clean_host.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(clean_host)
+        clean_host = parsed.hostname or clean_host
+        if parsed.port and int(port or 22) == 22:
+            port = parsed.port
+    elif ":" in clean_host and clean_host.count(":") == 1:
+        # Handle user typing "1.2.3.4:8080" directly into host field!
+        h_part, p_part = clean_host.rsplit(":", 1)
+        if p_part.isdigit():
+            clean_host = h_part
+            port = int(p_part)
+
     t0 = time.perf_counter()
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
+        with socket.create_connection((clean_host, int(port)), timeout=timeout):
             ms = (time.perf_counter() - t0) * 1000.0
-            return True, ms
-    except Exception:
-        return False, 0.0
+            return True, ms, ""
+    except socket.timeout:
+        return False, 0.0, f"TCP 端口 {port} 连接超时（端口未开放或被防火墙拦截）"
+    except ConnectionRefusedError:
+        return False, 0.0, f"TCP 端口 {port} 拒绝连接（目标机器该端口无服务监听）"
+    except socket.gaierror:
+        return False, 0.0, "域名/IP 解析失败，请检查地址格式"
+    except Exception as e:
+        return False, 0.0, f"连接失败: {e}"
 
 
-def measure_http_ping(url: str, timeout: float = 6.0) -> tuple[bool, float]:
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
+def measure_http_ping(url: str, timeout: float = 6.0) -> tuple[bool, float, str]:
+    clean_url = url.strip()
+    if not clean_url.startswith(("http://", "https://")):
+        clean_url = "http://" + clean_url
     t0 = time.perf_counter()
     ctx = ssl.create_default_context()
-    req = urllib.request.Request(url, headers={"User-Agent": "TeleProbe/1.0"}, method="GET")
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(clean_url, headers={"User-Agent": "TeleProbe/1.0"}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            ok = 200 <= resp.status < 500
             ms = (time.perf_counter() - t0) * 1000.0
-            return ok, ms
+            if 200 <= resp.status < 500:
+                return True, ms, ""
+            return False, 0.0, f"HTTP 状态异常 ({resp.status})"
     except urllib.error.HTTPError as he:
-        # 401/403/404 still means the HTTP server itself is alive & responding
         if 200 <= he.code < 500:
-            return True, (time.perf_counter() - t0) * 1000.0
-        return False, 0.0
-    except Exception:
-        return False, 0.0
+            return True, (time.perf_counter() - t0) * 1000.0, ""
+        return False, 0.0, f"HTTP 错误状态码: {he.code}"
+    except socket.timeout:
+        return False, 0.0, "HTTP 请求超时（网站无法访问或端口不通）"
+    except Exception as e:
+        return False, 0.0, f"HTTP 访问失败: {e}"
 
 
 class ProbeMonitorEngine:
@@ -442,7 +467,7 @@ class ProbeMonitorEngine:
                     if n["probe_mode"] == "local":
                         metrics = self.local_collector.collect()
                         if n.get("target_host"):
-                            ok, ms = measure_tcp_ping(n["target_host"], n.get("target_port") or 22, timeout=3.0)
+                            ok, ms, _ = measure_tcp_ping(n["target_host"], n.get("target_port") or 22, timeout=3.0)
                             if ok:
                                 metrics["ping_ms"] = ms
                         updated = self.db.record_agent_metrics(n["id"], metrics, tz=tz)
@@ -453,50 +478,65 @@ class ProbeMonitorEngine:
                 pass
             self._stop.wait(10.0)
 
+    def check_single_active_node(self, n: dict, immediate: bool = False) -> Optional[dict]:
+        mode = n["probe_mode"]
+        host = (n.get("target_host") or "").strip()
+        if not host:
+            return None
+        tz = self.cfg.get_timezone()
+        now_str = datetime.datetime.now(tz=tz).strftime("%Y-%m-%d %H:%M:%S")
+
+        if mode == "tcp":
+            ok, ms, err = measure_tcp_ping(host, n.get("target_port") or 22)
+        elif mode == "http":
+            ok, ms, err = measure_http_ping(host)
+        elif mode == "agent":
+            ok, ms, _ = measure_tcp_ping(host, n.get("target_port") or 22)
+            if ok and n["is_online"]:
+                with self.db._lock, self.db._connect() as conn:
+                    conn.execute("UPDATE nodes SET ping_ms = ? WHERE id = ?", (round(ms, 1), n["id"]))
+            return self.db.get_node(n["id"], include_secrets=False)
+        else:
+            return None
+
+        updated = self.db.record_active_check_result(
+            n["id"], ok=ok, latency_ms=ms, error_msg=err, immediate=immediate
+        )
+        if not updated:
+            return None
+        if ok:
+            self.evaluate_node_after_report(updated)
+        elif updated.get("_just_went_offline"):
+            self.db.add_alert_log(n["id"], n["name"], "offline", f"{mode.upper()} 连续两次连接失败: {err}", tz)
+            if n.get("alert_enabled", 1) and not self._is_muted():
+                try:
+                    self.send_owner_msg(
+                        f"🔴 <b>【节点连接中断告警】</b> {html.escape(n['region'])} <b>{html.escape(n['name'])}</b>\n"
+                        "━━━━━━━━━━━━━━\n"
+                        f"🌐 检测方式：{mode.upper()} 主动拨测\n"
+                        f"❌ 原因：{html.escape(err)}\n"
+                        f"🕒 时间：{now_str}"
+                    )
+                except Exception:
+                    pass
+        return updated
+
+    def trigger_async_check(self, node_id: int):
+        def _worker():
+            n = self.db.get_node(node_id, include_secrets=True)
+            if n:
+                self.check_single_active_node(n, immediate=True)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _active_prober_loop(self):
         while not self._stop.is_set():
             try:
-                tz = self.cfg.get_timezone()
-                now_str = datetime.datetime.now(tz=tz).strftime("%Y-%m-%d %H:%M:%S")
                 for n in self.db.list_nodes(include_secrets=True):
                     if self._stop.is_set():
                         break
-                    mode = n["probe_mode"]
-                    host = (n.get("target_host") or "").strip()
-                    if not host:
-                        continue
-                    if mode == "tcp":
-                        ok, ms = measure_tcp_ping(host, n.get("target_port") or 22)
-                    elif mode == "http":
-                        ok, ms = measure_http_ping(host)
-                    elif mode == "agent":
-                        # Optional supplemental TCP latency measurement for agent nodes
-                        ok, ms = measure_tcp_ping(host, n.get("target_port") or 22)
-                        if ok and n["is_online"]:
-                            with self.db._lock, self.db._connect() as conn:
-                                conn.execute("UPDATE nodes SET ping_ms = ? WHERE id = ?", (round(ms, 1), n["id"]))
-                        continue
-                    else:
-                        continue
-
-                    updated = self.db.record_active_check_result(n["id"], ok=ok, latency_ms=ms)
-                    if not updated:
-                        continue
-                    if ok:
-                        self.evaluate_node_after_report(updated)
-                    elif updated.get("_just_went_offline"):
-                        self.db.add_alert_log(n["id"], n["name"], "offline", f"{mode.upper()} 连续两次连接超时", tz)
-                        if n.get("alert_enabled", 1) and not self._is_muted():
-                            try:
-                                self.send_owner_msg(
-                                    f"🔴 <b>【节点连接中断告警】</b> {html.escape(n['region'])} <b>{html.escape(n['name'])}</b>\n"
-                                    "━━━━━━━━━━━━━━\n"
-                                    f"🌐 检测方式：{mode.upper()} 主动拨测\n"
-                                    f"❌ 连续 2 次连接超时无响应\n"
-                                    f"🕒 时间：{now_str}"
-                                )
-                            except Exception:
-                                pass
+                    if n["probe_mode"] in ("tcp", "http") or (n["probe_mode"] == "agent" and n.get("target_host")):
+                        self.check_single_active_node(n, immediate=False)
             except Exception:
                 pass
             self._stop.wait(25.0)
