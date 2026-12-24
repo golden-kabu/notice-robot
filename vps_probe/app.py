@@ -36,6 +36,10 @@ def make_admin_token(password: str) -> str:
     return hmac.new(f"teleprobe-v1:{password}".encode("utf-8"), b"admin-session", hashlib.sha256).hexdigest()
 
 
+def safe_compare(a: str, b: str) -> bool:
+    return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
 class TeleProbeHandler(BaseHTTPRequestHandler):
     server_version = "TeleProbe/1.0"
 
@@ -76,7 +80,7 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
             return True
         auth = self.headers.get("Authorization") or ""
         if auth.startswith("Bearer "):
-            return hmac.compare_digest(auth[7:].strip(), make_admin_token(pwd))
+            return safe_compare(auth[7:].strip(), make_admin_token(pwd))
         return False
 
     def _resolve_master_url(self) -> str:
@@ -256,7 +260,7 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
                 if not pwd:
                     self._send_json(200, {"ok": True, "token": ""})
                     return
-                if hmac.compare_digest(str(body.get("password") or ""), pwd):
+                if safe_compare(str(body.get("password") or ""), pwd):
                     self._send_json(200, {"ok": True, "token": make_admin_token(pwd)})
                 else:
                     self._send_json(403, {"ok": False, "error": "管理员密码错误"})

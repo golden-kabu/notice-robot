@@ -37,6 +37,10 @@ def make_auth_token(password: str) -> str:
     return hmac.new(secret, b"session-auth", hashlib.sha256).hexdigest()
 
 
+def safe_compare(a: str, b: str) -> bool:
+    return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
 def enrich_event(ev: dict, tz: datetime.timezone) -> dict:
     item = dict(ev)
     today = datetime.datetime.now(tz=tz).date()
@@ -101,10 +105,10 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
         auth_header = self.headers.get("Authorization") or ""
         if auth_header.startswith("Bearer "):
             provided = auth_header[7:].strip()
-            if hmac.compare_digest(provided, expected):
+            if safe_compare(provided, expected):
                 return True
         q_tok = (query_params.get("token") or [""])[0]
-        if q_tok and hmac.compare_digest(q_tok, expected):
+        if q_tok and safe_compare(q_tok, expected):
             return True
         return False
 
@@ -293,7 +297,7 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                     self._send_json(200, {"ok": True, "token": ""})
                     return
                 entered = str(body.get("password") or "")
-                if hmac.compare_digest(entered, pwd):
+                if safe_compare(entered, pwd):
                     self._send_json(200, {"ok": True, "token": make_auth_token(pwd)})
                 else:
                     self._send_json(403, {"ok": False, "error": "密码错误，请重试"})
