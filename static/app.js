@@ -439,6 +439,7 @@
                   </div>
                   <div class="ev-group-right">
                     ${sub ? `<span class="ev-group-subtotal">${escapeHtml(sub)}</span>` : ""}
+                    <button type="button" class="btn btn-ghost btn-sm" data-add-in-cat="${escapeHtml(c)}" title="在此分组下新增事件">＋ 添加</button>
                     <span class="ev-chevron">▼</span>
                   </div>
                 </div>
@@ -501,7 +502,22 @@
     $("#ev-schedule-preview").textContent = `💡 计划预览：事件周期为【${evCycleDesc}】；机器人将【${remDesc}】。`;
   }
 
+  function syncCustomCatOptions() {
+    const sel = $("#ev-cat-select");
+    const customOpt = sel.querySelector('option[value="__custom__"]');
+    Array.from(sel.querySelectorAll("option[data-dynamic-cat]")).forEach((o) => o.remove());
+    const dynamicCats = sortedCats(state.events).filter((c) => !CAT_ORDER.includes(c));
+    dynamicCats.forEach((c) => {
+      const opt = document.createElement("option");
+      opt.value = c;
+      opt.textContent = `📂 ${c}`;
+      opt.setAttribute("data-dynamic-cat", "1");
+      sel.insertBefore(opt, customOpt);
+    });
+  }
+
   function setEventCategoryField(cat) {
+    syncCustomCatOptions();
     const sel = $("#ev-cat-select");
     const custom = $("#ev-cat-custom");
     const known = Array.from(sel.options).map((o) => o.value);
@@ -1381,6 +1397,12 @@
 
     // Event card actions delegation
     $("#event-list").addEventListener("click", async (e) => {
+      const addCatBtn = e.target.closest("[data-add-in-cat]");
+      if (addCatBtn) {
+        openEventModal(null);
+        setEventCategoryField(addCatBtn.dataset.addInCat);
+        return;
+      }
       const grpHead = e.target.closest("[data-toggle-group]");
       if (grpHead && !e.target.closest("button, a")) {
         const g = grpHead.dataset.toggleGroup;
@@ -1765,6 +1787,7 @@
         openEventModal({
           id: "",
           name: `【存款到期】${acc.name}`,
+          category: "生活账单",
           event_date: acc.maturity_date,
           event_cycle_val: 1,
           event_cycle_unit: "once",
