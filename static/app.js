@@ -9,6 +9,9 @@
     memos: [],
     events: [],
     eventFilter: "all",
+    eventCat: "all",
+    eventView: localStorage.getItem("telememo_event_view") || "grouped",
+    collapsedCats: JSON.parse(localStorage.getItem("telememo_collapsed_cats") || "[]"),
     savingsDash: null,
     savingsRecords: [],
     clearPasswordFlag: false,
@@ -241,12 +244,21 @@
       .join("");
   }
 
+  function closeMemoModal() {
+    $("#memo-modal").classList.add("hidden");
+  }
+
   function resetMemoForm() {
     $("#memo-edit-id").value = "";
     $("#memo-form").reset();
-    $("#memo-form-title").textContent = "✍️ 快速记录新便签";
+    $("#memo-form-title").textContent = "✍️ 新建随身便签";
     $("#memo-submit-btn").textContent = "💾 保存便签";
-    $("#memo-cancel-btn").classList.add("hidden");
+  }
+
+  function openNewMemoModal() {
+    resetMemoForm();
+    $("#memo-modal").classList.remove("hidden");
+    setTimeout(() => $("#memo-uid").focus(), 60);
   }
 
   function startEditMemo(memo) {
@@ -258,9 +270,8 @@
     $("#memo-pinned").checked = Boolean(memo.pinned);
     $("#memo-form-title").textContent = `✏️ 编辑便签 [${memo.uid}]`;
     $("#memo-submit-btn").textContent = "💾 更新便签";
-    $("#memo-cancel-btn").classList.remove("hidden");
-    window.scrollTo({ top: 0, behavior: "smooth" });
-    $("#memo-content").focus();
+    $("#memo-modal").classList.remove("hidden");
+    setTimeout(() => $("#memo-content").focus(), 60);
   }
 
   // ---------------- EVENTS ----------------
@@ -294,15 +305,148 @@
     $("#stat-events-cost").textContent = parts.length ? parts.join(" ｜ ") : "暂无记录费用";
   }
 
+  const CAT_ORDER = ["手机号到期", "VPS续费", "软件订阅", "生活账单", "未来计划", "其他事项"];
+  const CAT_ICONS = {
+    手机号到期: "📱",
+    VPS续费: "🖥️",
+    软件订阅: "📦",
+    未来计划: "🗓️",
+    生活账单: "💳",
+    其他事项: "📌",
+  };
+  const catIcon = (c) => CAT_ICONS[c] || "📂";
+
+  function sortedCats(events) {
+    const set = new Set(events.map((e) => e.category || "未来计划"));
+    return [...CAT_ORDER.filter((c) => set.has(c)), ...[...set].filter((c) => !CAT_ORDER.includes(c))];
+  }
+
+  function renderCatBar() {
+    const bar = $("#event-cat-bar");
+    if (!bar) return;
+    const cats = sortedCats(state.events);
+    if (state.eventCat !== "all" && !cats.includes(state.eventCat)) state.eventCat = "all";
+    const chip = (key, label, cnt) =>
+      `<button type="button" class="cat-chip ${state.eventCat === key ? "active" : ""}" data-cat="${escapeHtml(
+        key
+      )}">${label}<span class="cat-cnt">${cnt}</span></button>`;
+    bar.innerHTML =
+      chip("all", "全部分组", state.events.length) +
+      cats
+        .map((c) =>
+          chip(c, `${catIcon(c)} ${escapeHtml(c)}`, state.events.filter((e) => (e.category || "未来计划") === c).length)
+        )
+        .join("");
+  }
+
+  function duePillHtml(ev) {
+    if (!ev.enabled) return `<div class="due-pill muted-pill">已暂停<small>${escapeHtml(ev.event_date.slice(5))}</small></div>`;
+    const d = ev.days_left;
+    let cls = "";
+    let big;
+    if (d < 0) {
+      cls = "urgent";
+      big = `逾期${Math.abs(d)}天`;
+    } else if (d === 0) {
+      cls = "urgent";
+      big = "今天";
+    } else if (d <= 7) {
+      cls = "soon";
+      big = `${d} 天`;
+    } else {
+      big = `${d} 天`;
+    }
+    return `<div class="due-pill ${cls}">${big}<small>${escapeHtml(ev.event_date.slice(5))}</small></div>`;
+  }
+
+  function eventRowHtml(ev) {
+    const sub = [`🔄 ${escapeHtml(ev.event_cycle_text)}`];
+    if (ev.enabled && ev.next_remind_str) sub.push(`⏰ 下次提醒 ${escapeHtml(ev.next_remind_str.slice(5))}`);
+    if (ev.notes) sub.push(`<span class="ev-note-inline" title="${escapeHtml(ev.notes)}">📝 ${escapeHtml(ev.notes)}</span>`);
+    return `
+      <div class="ev-row ${!ev.enabled ? "paused" : ""}">
+        <div class="ev-row-main">
+          ${duePillHtml(ev)}
+          <div class="ev-info">
+            <div class="ev-name-line">
+              <span class="ev-title">${escapeHtml(ev.name)}</span>
+              ${ev.cost_text ? `<span class="cost-badge">${escapeHtml(ev.cost_text)}</span>` : ""}
+              ${ev.url ? `<a class="url-chip" href="${escapeHtml(ev.url)}" target="_blank" rel="noopener noreferrer">🌐 网址 ↗</a>` : ""}
+            </div>
+            <div class="ev-subline">${sub.map((s) => `<span>${s}</span>`).join("")}</div>
+          </div>
+        </div>
+        <div class="ev-actions">
+          ${ev.enabled ? `<button type="button" class="btn btn-outline btn-sm" data-done-ev="${ev.id}" title="本期已办，顺延到下一周期">✅ 已办</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-sm" data-test-ev="${ev.id}" title="立即发送一条测试提醒到 Telegram">🔔</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-toggle-ev="${ev.id}" title="${ev.enabled ? "暂停提醒" : "恢复提醒"}">${ev.enabled ? "⏸" : "▶️"}</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-edit-ev="${ev.id}" title="编辑">✏️</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-del-ev="${ev.id}" title="删除">🗑️</button>
+        </div>
+      </div>`;
+  }
+
   function renderEvents() {
+    renderCatBar();
+    $$("#event-view-switcher .view-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === state.eventView));
     const container = $("#event-list");
     let list = state.events;
+    if (state.eventCat !== "all") {
+      list = list.filter((e) => (e.category || "未来计划") === state.eventCat);
+    }
     if (state.eventFilter === "active") {
       list = list.filter((e) => e.enabled);
     } else if (state.eventFilter === "soon") {
       list = list.filter((e) => e.enabled && e.days_left >= 0 && e.days_left <= 7);
     } else if (state.eventFilter === "paused") {
       list = list.filter((e) => !e.enabled);
+    }
+
+    if (list.length) {
+      if (state.eventView === "timeline") {
+        const sorted = [...list].sort((a, b) => {
+          if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+          return a.days_left - b.days_left;
+        });
+        container.innerHTML = `<div class="ev-group"><div class="ev-group-body">${sorted
+          .map((ev) => eventRowHtml(ev).replace('<div class="ev-info">', `<div class="ev-info" data-cat-tag="1">`).replace(
+            '<span class="ev-title">',
+            `<span class="tag">${catIcon(ev.category)} ${escapeHtml(ev.category || "")}</span> <span class="ev-title">`
+          ))
+          .join("")}</div></div>`;
+      } else {
+        const cats = sortedCats(list);
+        container.innerHTML = cats
+          .map((c) => {
+            const items = list
+              .filter((e) => (e.category || "未来计划") === c)
+              .sort((a, b) => (a.enabled !== b.enabled ? (a.enabled ? -1 : 1) : a.days_left - b.days_left));
+            const soonN = items.filter((e) => e.enabled && e.days_left <= 7).length;
+            const totals = {};
+            items.forEach((e) => {
+              if (!e.enabled || !e.cost) return;
+              const n = parseFloat(String(e.cost).replace(/[^0-9.-]/g, ""));
+              if (!isNaN(n) && n > 0) totals[e.currency || "CNY"] = (totals[e.currency || "CNY"] || 0) + n;
+            });
+            const sub = Object.entries(totals).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(" · ");
+            const collapsed = state.collapsedCats.includes(c);
+            return `
+              <section class="ev-group ${collapsed ? "collapsed" : ""}" data-group="${escapeHtml(c)}">
+                <div class="ev-group-header" data-toggle-group="${escapeHtml(c)}">
+                  <div class="ev-group-title"><span class="ev-group-icon">${catIcon(c)}</span>${escapeHtml(c)}
+                    <span class="badge">${items.length}</span>
+                    ${soonN ? `<span class="tag tag-warn">${soonN} 项临期</span>` : ""}
+                  </div>
+                  <div class="ev-group-right">
+                    ${sub ? `<span class="ev-group-subtotal">${escapeHtml(sub)}</span>` : ""}
+                    <span class="ev-chevron">▼</span>
+                  </div>
+                </div>
+                <div class="ev-group-body">${items.map(eventRowHtml).join("")}</div>
+              </section>`;
+          })
+          .join("");
+      }
     }
 
     if (!list.length) {
@@ -314,88 +458,6 @@
       `;
       return;
     }
-
-    container.innerHTML = list
-      .map((ev) => {
-        let dueTag = "";
-        let urgencyClass = "";
-        if (!ev.enabled) {
-          dueTag = `<span class="tag">⏸ 已暂停</span>`;
-        } else if (ev.days_left < 0) {
-          dueTag = `<span class="tag tag-danger">⚠️ 已逾期 ${Math.abs(ev.days_left)} 天</span>`;
-          urgencyClass = "due-urgent";
-        } else if (ev.days_left === 0) {
-          dueTag = `<span class="tag tag-danger">🔥 今天到期</span>`;
-          urgencyClass = "due-urgent";
-        } else if (ev.days_left <= 7) {
-          dueTag = `<span class="tag tag-warn">⏳ 剩余 ${ev.days_left} 天</span>`;
-          urgencyClass = "due-soon";
-        } else {
-          dueTag = `<span class="tag tag-green">剩余 ${ev.days_left} 天</span>`;
-        }
-
-        return `
-          <article class="event-card ${!ev.enabled ? "paused" : ""} ${urgencyClass}">
-            <div class="event-top">
-              <div class="event-title-row">
-                <h3 class="event-name">${escapeHtml(ev.name)}</h3>
-                ${dueTag}
-                ${ev.cost_text ? `<span class="cost-badge">💰 ${escapeHtml(ev.cost_text)}</span>` : ""}
-              </div>
-              ${
-                ev.url
-                  ? `<a href="${escapeHtml(ev.url)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">🌐 打开网址 ↗</a>`
-                  : ""
-              }
-            </div>
-
-            <div class="event-meta-grid">
-              <div class="meta-item">
-                <span>📅 目标日期 / 事件周期</span>
-                <strong>${escapeHtml(ev.event_date)} · ${escapeHtml(ev.event_cycle_text)}</strong>
-              </div>
-              <div class="meta-item">
-                <span>🔁 Telegram 提醒周期</span>
-                <strong>${escapeHtml(ev.remind_cycle_text)}</strong>
-              </div>
-              <div class="meta-item">
-                <span>⏰ 下次自动提醒时间</span>
-                <strong>${ev.next_remind_str ? escapeHtml(ev.next_remind_str) : "已暂停 / 无后续计划"}</strong>
-              </div>
-              ${
-                ev.url
-                  ? `<div class="meta-item">
-                      <span>🔗 关联网址</span>
-                      <a href="${escapeHtml(ev.url)}" target="_blank" rel="noopener noreferrer" class="event-link">${escapeHtml(ev.url)}</a>
-                    </div>`
-                  : ""
-              }
-            </div>
-
-            ${ev.notes ? `<div class="muted" style="font-size: 0.85rem;">📝 备注：${escapeHtml(ev.notes)}</div>` : ""}
-
-            <div class="event-bottom">
-              <span class="memo-time">
-                ${ev.last_reminded_str ? `上次提醒：${escapeHtml(ev.last_reminded_str)}` : `创建于：${escapeHtml(ev.created_at)}`}
-              </span>
-              <div class="btn-wrap">
-                <button type="button" class="btn btn-outline btn-sm" data-test-ev="${ev.id}">🔔 立即测试提醒</button>
-                ${
-                  ev.enabled
-                    ? `<button type="button" class="btn btn-outline btn-sm" data-done-ev="${ev.id}">✅ 本期已办/顺延</button>`
-                    : ""
-                }
-                <button type="button" class="btn btn-ghost btn-sm" data-toggle-ev="${ev.id}">
-                  ${ev.enabled ? "⏸ 暂停" : "▶️ 启用"}
-                </button>
-                <button type="button" class="btn btn-ghost btn-sm" data-edit-ev="${ev.id}">✏️ 编辑</button>
-                <button type="button" class="btn btn-danger-ghost btn-sm" data-del-ev="${ev.id}">🗑️</button>
-              </div>
-            </div>
-          </article>
-        `;
-      })
-      .join("");
   }
 
   // Event Modal logic
@@ -439,6 +501,27 @@
     $("#ev-schedule-preview").textContent = `💡 计划预览：事件周期为【${evCycleDesc}】；机器人将【${remDesc}】。`;
   }
 
+  function setEventCategoryField(cat) {
+    const sel = $("#ev-cat-select");
+    const custom = $("#ev-cat-custom");
+    const known = Array.from(sel.options).map((o) => o.value);
+    if (known.includes(cat) && cat !== "__custom__") {
+      sel.value = cat;
+      custom.classList.add("hidden");
+      custom.value = "";
+    } else {
+      sel.value = "__custom__";
+      custom.classList.remove("hidden");
+      custom.value = cat;
+    }
+  }
+
+  function getEventCategoryField() {
+    const sel = $("#ev-cat-select").value;
+    if (sel === "__custom__") return $("#ev-cat-custom").value.trim() || "其他事项";
+    return sel;
+  }
+
   function openEventModal(ev = null) {
     $("#event-form").reset();
     if (!ev) {
@@ -451,10 +534,12 @@
       $("#remind-mode-interval").classList.remove("hidden");
       $("#remind-mode-advance").classList.add("hidden");
       $("#ev-enabled").checked = true;
+      setEventCategoryField(state.eventCat !== "all" ? state.eventCat : "未来计划");
     } else {
       $("#event-modal-title").textContent = `✏️ 编辑事件：${ev.name}`;
       $("#ev-id").value = ev.id;
       $("#ev-name").value = ev.name;
+      setEventCategoryField(ev.category || "未来计划");
       $("#ev-date").value = ev.event_date;
 
       const key = `${ev.event_cycle_val}:${ev.event_cycle_unit}`;
@@ -1076,7 +1161,28 @@
       }
     });
 
-    $("#memo-cancel-btn").addEventListener("click", resetMemoForm);
+    $("#btn-new-memo").addEventListener("click", openNewMemoModal);
+
+    $("#ev-cat-select").addEventListener("change", () => {
+      const isCustom = $("#ev-cat-select").value === "__custom__";
+      $("#ev-cat-custom").classList.toggle("hidden", !isCustom);
+      if (isCustom) $("#ev-cat-custom").focus();
+    });
+
+    $("#event-cat-bar").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-cat]");
+      if (!chip) return;
+      state.eventCat = chip.dataset.cat;
+      renderEvents();
+    });
+
+    $("#event-view-switcher").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-view]");
+      if (!btn) return;
+      state.eventView = btn.dataset.view;
+      localStorage.setItem("telememo_event_view", state.eventView);
+      renderEvents();
+    });
 
     // Save / Update Memo
     $("#memo-form").addEventListener("submit", async (e) => {
@@ -1098,6 +1204,7 @@
           showToast(`便签 [${payload.uid}] 已保存！向机器人发送 ${payload.uid} 即可查询`, "success");
         }
         resetMemoForm();
+        closeMemoModal();
         await loadMemos();
       } catch (err) {
         showToast(err.message, "error");
@@ -1241,6 +1348,7 @@
 
       const payload = {
         name: $("#ev-name").value.trim(),
+        category: getEventCategoryField(),
         event_date: $("#ev-date").value,
         event_cycle_val,
         event_cycle_unit,
@@ -1273,6 +1381,16 @@
 
     // Event card actions delegation
     $("#event-list").addEventListener("click", async (e) => {
+      const grpHead = e.target.closest("[data-toggle-group]");
+      if (grpHead && !e.target.closest("button, a")) {
+        const g = grpHead.dataset.toggleGroup;
+        const idx = state.collapsedCats.indexOf(g);
+        if (idx >= 0) state.collapsedCats.splice(idx, 1);
+        else state.collapsedCats.push(g);
+        localStorage.setItem("telememo_collapsed_cats", JSON.stringify(state.collapsedCats));
+        renderEvents();
+        return;
+      }
       const testBtn = e.target.closest("[data-test-ev]");
       if (testBtn) {
         try {

@@ -76,72 +76,16 @@
   <main class="container main-content">
     <!-- ==================== TAB 1: 随身便签 ==================== -->
     <section id="tab-memos" class="tab-panel active">
-      <!-- 快速写便签面板 -->
-      <div class="card composer-card">
-        <div class="card-header">
-          <h2 id="memo-form-title">✍️ 快速记录新便签</h2>
-          <span class="hint-pill">向 Telegram 机器人发送 UID 即可随时取回内容</span>
-        </div>
-        <form id="memo-form">
-          <input type="hidden" id="memo-edit-id" value="" />
-          <div class="form-row memo-top-row">
-            <div class="form-group uid-group">
-              <label for="memo-uid">唯一 UID <span class="req">*</span></label>
-              <div class="input-with-action">
-                <input
-                  type="text"
-                  id="memo-uid"
-                  placeholder="例如: wifi / vps1 / 银行卡 / 101"
-                  required
-                  autocomplete="off"
-                />
-                <button type="button" id="btn-random-uid" class="mini-action-btn" title="随机生成简短唯一 UID">
-                  🎲 随机
-                </button>
-              </div>
-            </div>
-
-            <div class="form-group">
-              <label for="memo-title">便签标题 <span class="opt">(选填，留空自动取首行)</span></label>
-              <input type="text" id="memo-title" placeholder="例如: 家里路由器与宽带账号" autocomplete="off" />
-            </div>
-
-            <div class="form-group tags-group">
-              <label for="memo-tags">分类标签 <span class="opt">(选填)</span></label>
-              <input type="text" id="memo-tags" placeholder="如: 密码, 服务器" autocomplete="off" />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label for="memo-content">便签内容 <span class="req">*</span> <span class="opt">(支持 Ctrl + Enter 快捷保存)</span></label>
-            <textarea
-              id="memo-content"
-              rows="4"
-              placeholder="写下容易忘的账号、地址、命令、备忘信息..."
-              required
-            ></textarea>
-          </div>
-
-          <div class="composer-footer">
-            <label class="checkbox-label">
-              <input type="checkbox" id="memo-pinned" />
-              <span>📌 置顶此便签</span>
-            </label>
-            <div class="btn-group">
-              <button type="button" id="memo-cancel-btn" class="btn btn-ghost hidden">取消编辑</button>
-              <button type="submit" id="memo-submit-btn" class="btn btn-primary">💾 保存便签</button>
-            </div>
-          </div>
-        </form>
-      </div>
-
-      <!-- 搜索与列表工具栏 -->
-      <div class="toolbar">
+      <!-- 顶部简洁操作栏 -->
+      <div class="toolbar memo-toolbar">
         <div class="search-box">
           <span class="search-icon">🔍</span>
           <input type="search" id="memo-search" placeholder="搜索便签 UID、标题、标签或内容..." />
         </div>
-        <div class="toolbar-meta" id="memo-count-label">共 0 条便签</div>
+        <div class="toolbar-right">
+          <span class="toolbar-meta" id="memo-count-label">共 0 条便签</span>
+          <button type="button" id="btn-new-memo" class="btn btn-primary">➕ 新建便签</button>
+        </div>
       </div>
 
       <!-- 便签卡片网格 -->
@@ -153,35 +97,42 @@
       <!-- 顶部统计概览 -->
       <div class="stats-bar">
         <div class="stat-card">
-          <span class="stat-label">启用中事件</span>
+          <span class="stat-label">启用中提醒</span>
           <strong class="stat-value" id="stat-events-active">0</strong>
         </div>
         <div class="stat-card warn">
-          <span class="stat-label">7 天内到期/目标</span>
+          <span class="stat-label">7 天内临期</span>
           <strong class="stat-value" id="stat-events-soon">0</strong>
         </div>
         <div class="stat-card accent">
-          <span class="stat-label">周期费用汇总</span>
+          <span class="stat-label">启用事件费用汇总</span>
           <strong class="stat-value stat-cost" id="stat-events-cost">无费用项</strong>
         </div>
       </div>
 
-      <!-- 事件操作栏 -->
-      <div class="toolbar">
+      <!-- 分组快捷切换栏 -->
+      <div class="cat-tabs-bar" id="event-cat-bar"></div>
+
+      <!-- 事件搜索、状态筛选与视图切换栏 -->
+      <div class="toolbar event-toolbar">
         <div class="search-box">
           <span class="search-icon">🔍</span>
-          <input type="search" id="event-search" placeholder="搜索事件名称、网址、费用或备注..." />
+          <input type="search" id="event-search" placeholder="搜索事件名称、分组、网址或备注..." />
         </div>
         <div class="filter-pills" id="event-filters">
-          <button type="button" class="pill active" data-filter="all">全部</button>
+          <button type="button" class="pill active" data-filter="all">全部状态</button>
           <button type="button" class="pill" data-filter="active">启用中</button>
           <button type="button" class="pill" data-filter="soon">7天内</button>
           <button type="button" class="pill" data-filter="paused">已暂停</button>
         </div>
+        <div class="view-switcher" id="event-view-switcher" title="切换分组折叠或按到期时间排序">
+          <button type="button" class="view-btn active" data-view="grouped">📂 分组视图</button>
+          <button type="button" class="view-btn" data-view="timeline">⏳ 时间排序</button>
+        </div>
         <button type="button" id="btn-new-event" class="btn btn-primary">➕ 添加事件</button>
       </div>
 
-      <!-- 事件列表 -->
+      <!-- 事件分组/时间轴容器 -->
       <div id="event-list" class="event-list"></div>
     </section>
 
@@ -406,6 +357,56 @@
     </section>
   </main>
 
+  <!-- ==================== 新建/编辑便签弹窗 ==================== -->
+  <div id="memo-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="memo-form-title">✍️ 新建随身便签</h2>
+          <span class="opt">向 Telegram 机器人直接发送 UID 即可随时取回内容</span>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="memo-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="memo-form">
+        <input type="hidden" id="memo-edit-id" value="" />
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="memo-uid">唯一 UID <span class="req">*</span></label>
+            <div class="input-with-action">
+              <input type="text" id="memo-uid" placeholder="如: wifi / nuyek / bank" required autocomplete="off" />
+              <button type="button" id="btn-random-uid" class="mini-action-btn" title="随机生成简短 UID">🎲 随机</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="memo-tags">分类标签 <span class="opt">(选填，逗号分隔)</span></label>
+            <input type="text" id="memo-tags" placeholder="如: 账号, 服务器" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="memo-title">便签标题 <span class="opt">(选填，留空自动取首行)</span></label>
+          <input type="text" id="memo-title" placeholder="例如: 家里路由器与宽带账号" autocomplete="off" />
+        </div>
+
+        <div class="form-group">
+          <label for="memo-content">便签内容 <span class="req">*</span> <span class="opt">(Ctrl + Enter 快捷保存)</span></label>
+          <textarea id="memo-content" rows="6" placeholder="写下容易忘的账号、地址、命令、备忘信息..." required></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <label class="checkbox-label">
+            <input type="checkbox" id="memo-pinned" />
+            <span>📌 置顶此便签</span>
+          </label>
+          <div class="btn-group">
+            <button type="button" id="memo-cancel-btn" class="btn btn-ghost" data-close-modal="memo-modal">取消</button>
+            <button type="submit" id="memo-submit-btn" class="btn btn-primary">💾 保存便签</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- ==================== 添加/编辑事件弹窗 ==================== -->
   <div id="event-modal" class="modal-backdrop hidden">
     <div class="modal-card">
@@ -420,19 +421,34 @@
         <div class="form-row two-col">
           <div class="form-group">
             <label for="ev-name">事件名称 <span class="req">*</span></label>
-            <input type="text" id="ev-name" placeholder="例如: 搬瓦工 VPS 续费 / 房租 / 域名到期" required />
+            <input type="text" id="ev-name" placeholder="例如: Giffgaff 保号 / Nuyek 小钢炮续费 / ChatGPT 会员" required />
           </div>
 
           <div class="form-group">
-            <label for="ev-date">目标日期 / 下次事件日期 <span class="req">*</span></label>
-            <input type="date" id="ev-date" required />
+            <label for="ev-cat-select">所属分组 <span class="req">*</span></label>
+            <div class="input-with-action">
+              <select id="ev-cat-select">
+                <option value="手机号到期">📱 手机号到期 / 保号</option>
+                <option value="VPS续费">🖥️ VPS / 域名续费</option>
+                <option value="软件订阅">📦 软件与会员订阅</option>
+                <option value="未来计划">🗓️ 未来计划 / 待办</option>
+                <option value="生活账单">💳 生活账单 / 财务</option>
+                <option value="其他事项">📌 其他事项</option>
+                <option value="__custom__">➕ 自定义新分组...</option>
+              </select>
+            </div>
+            <input type="text" id="ev-cat-custom" class="hidden" style="margin-top: 6px;" placeholder="输入自定义分组名称，如: 域名到期 / 纪念日" />
           </div>
         </div>
 
-        <!-- 事件周期 -->
         <div class="form-row two-col">
           <div class="form-group">
-            <label for="ev-cycle-preset">事件周期（事件本身多久发生一次）</label>
+            <label for="ev-date">目标日期 / 下次到期日 <span class="req">*</span></label>
+            <input type="date" id="ev-date" required />
+          </div>
+
+          <div class="form-group">
+            <label for="ev-cycle-preset">事件周期（多久循环一次）</label>
             <select id="ev-cycle-preset">
               <option value="1:month">每月 (每 1 个月)</option>
               <option value="3:month">每季度 (每 3 个月)</option>
@@ -444,19 +460,19 @@
               <option value="custom">自定义事件周期...</option>
             </select>
           </div>
+        </div>
 
-          <div class="form-group hidden" id="ev-cycle-custom-box">
-            <label>自定义事件周期</label>
-            <div class="inline-inputs">
-              <span>每</span>
-              <input type="number" id="ev-cycle-val" min="1" max="3650" value="1" />
-              <select id="ev-cycle-unit">
-                <option value="day">天</option>
-                <option value="week">周</option>
-                <option value="month" selected>个月</option>
-                <option value="year">年</option>
-              </select>
-            </div>
+        <div class="form-group hidden" id="ev-cycle-custom-box">
+          <label>自定义事件周期</label>
+          <div class="inline-inputs">
+            <span>每</span>
+            <input type="number" id="ev-cycle-val" min="1" max="3650" value="1" />
+            <select id="ev-cycle-unit">
+              <option value="day">天</option>
+              <option value="week">周</option>
+              <option value="month" selected>个月</option>
+              <option value="year">年</option>
+            </select>
           </div>
         </div>
 

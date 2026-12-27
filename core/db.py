@@ -20,6 +20,19 @@ DEFAULT_FX_RATES_TO_CNY = {
 }
 
 
+def infer_event_category(name: str, notes: str = "") -> str:
+    text = f"{name} {notes}".lower()
+    if any(k in text for k in ("手机", "保号", "号卡", "giffgaff", "tello", "ultra", "gv", "voice", "sim", "esim", "话费", "电信", "移动", "联通")):
+        return "手机号到期"
+    if any(k in text for k in ("vps", "小鸡", "服务器", "域名", "domain", "nuyek", "evoxt", "搬瓦工", "dmit", "racknerd", "vultr", "cloudflare", "namecheap", "spaceship", "主机")):
+        return "VPS续费"
+    if any(k in text for k in ("订阅", "会员", "软件", "vip", "gpt", "claude", "openai", "gemini", "icloud", "apple", "netflix", "spotify", "youtube", "机场", "梯子", "office", "1password", "jetbrains")):
+        return "软件订阅"
+    if any(k in text for k in ("房租", "水费", "电费", "宽带", "信用卡", "花呗", "房贷", "车贷", "保险", "物业", "存款到期")):
+        return "生活账单"
+    return "未来计划"
+
+
 def add_months(dt_date: datetime.date, months: int) -> datetime.date:
     month_idx = dt_date.month - 1 + months
     year = dt_date.year + month_idx // 12
@@ -261,6 +274,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '未来计划',
                     event_date TEXT NOT NULL,
                     event_cycle_val INTEGER NOT NULL DEFAULT 1,
                     event_cycle_unit TEXT NOT NULL DEFAULT 'month',
@@ -342,6 +356,18 @@ class Database:
                 );
                 """
             )
+            # Non-destructive migration for events.category on existing databases
+            ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+            if "category" not in ev_cols:
+                conn.execute("ALTER TABLE events ADD COLUMN category TEXT NOT NULL DEFAULT ''")
+            uncategorized = conn.execute(
+                "SELECT id, name, notes FROM events WHERE category IS NULL OR TRIM(category) = ''"
+            ).fetchall()
+            for r in uncategorized:
+                conn.execute(
+                    "UPDATE events SET category = ? WHERE id = ?",
+                    (infer_event_category(r["name"], r["notes"] or ""), r["id"]),
+                )
 
     @staticmethod
     def _now_iso(tz: datetime.timezone) -> str:
@@ -503,14 +529,14 @@ class Database:
                 rows = conn.execute(
                     """
                     SELECT * FROM events
-                    WHERE name LIKE ? OR url LIKE ? OR notes LIKE ? OR cost LIKE ?
+                    WHERE name LIKE ? OR category LIKE ? OR url LIKE ? OR notes LIKE ? OR cost LIKE ?
                     ORDER BY enabled DESC,
                              CASE WHEN next_remind_at IS NULL THEN 1 ELSE 0 END ASC,
                              next_remind_at ASC,
                              event_date ASC,
                              id DESC
                     """,
-                    (like, like, like, like),
+                    (like, like, like, like, like),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -566,10 +592,13 @@ class Database:
             url = "https://" + url
 
         notes = str(data.get("notes", base.get("notes", ""))).strip()
+        raw_cat = str(data.get("category", base.get("category", ""))).strip()
+        category = raw_cat if raw_cat else infer_event_category(name, notes)
         enabled = 1 if data.get("enabled", base.get("enabled", 1)) else 0
 
         payload = {
             "name": name,
+            "category": category,
             "event_date": event_date,
             "event_cycle_val": event_cycle_val,
             "event_cycle_unit": event_cycle_unit,
@@ -596,14 +625,15 @@ class Database:
             cur = conn.execute(
                 """
                 INSERT INTO events (
-                    name, event_date, event_cycle_val, event_cycle_unit,
+                    name, category, event_date, event_cycle_val, event_cycle_unit,
                     remind_mode, remind_val, remind_unit, advance_days, remind_time,
                     cost, currency, url, notes, enabled,
                     next_remind_at, last_reminded_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 """,
                 (
                     payload["name"],
+                    payload["category"],
                     payload["event_date"],
                     payload["event_cycle_val"],
                     payload["event_cycle_unit"],
@@ -635,7 +665,7 @@ class Database:
             conn.execute(
                 """
                 UPDATE events SET
-                    name = ?, event_date = ?, event_cycle_val = ?, event_cycle_unit = ?,
+                    name = ?, category = ?, event_date = ?, event_cycle_val = ?, event_cycle_unit = ?,
                     remind_mode = ?, remind_val = ?, remind_unit = ?, advance_days = ?, remind_time = ?,
                     cost = ?, currency = ?, url = ?, notes = ?, enabled = ?,
                     next_remind_at = ?, updated_at = ?
@@ -643,6 +673,7 @@ class Database:
                 """,
                 (
                     payload["name"],
+                    payload["category"],
                     payload["event_date"],
                     payload["event_cycle_val"],
                     payload["event_cycle_unit"],
@@ -1698,14 +1729,15 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO events (
-                        name, event_date, event_cycle_val, event_cycle_unit,
+                        name, category, event_date, event_cycle_val, event_cycle_unit,
                         remind_mode, remind_val, remind_unit, advance_days, remind_time,
                         cost, currency, url, notes, enabled,
                         next_remind_at, last_reminded_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         norm["name"],
+                        norm["category"],
                         norm["event_date"],
                         norm["event_cycle_val"],
                         norm["event_cycle_unit"],

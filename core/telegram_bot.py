@@ -32,6 +32,19 @@ CURRENCY_SYMBOLS = {
     "USDT": "USDT ",
 }
 
+EVENT_CATEGORY_ICONS = {
+    "手机号到期": "📱",
+    "VPS续费": "🖥️",
+    "软件订阅": "📦",
+    "未来计划": "🗓️",
+    "生活账单": "💳",
+    "其他事项": "📌",
+}
+
+
+def get_category_icon(category: str) -> str:
+    return EVENT_CATEGORY_ICONS.get((category or "").strip(), "📂")
+
 
 def format_event_cycle_text(ev: dict) -> str:
     u = ev.get("event_cycle_unit", "month")
@@ -240,23 +253,18 @@ class TelegramEngine:
         uid = html.escape(memo["uid"])
         title = html.escape(memo["title"])
         content = html.escape(memo["content"])
-        tags = html.escape(memo.get("tags") or "")
-        updated = html.escape(memo.get("updated_at") or "")
+        raw_tags = [t.strip() for t in str(memo.get("tags") or "").replace("，", ",").split(",") if t.strip()]
+        tag_str = " ".join(f"#{html.escape(t)}" for t in raw_tags)
+        updated_date = html.escape(str(memo.get("updated_at") or "")[:16])
 
         lines = [
-            f"📌 <b>{title}</b>",
-            f"🔑 UID：<code>{uid}</code>",
+            f"📌 <b>{title}</b>  <code>{uid}</code>",
+            "",
+            f"<blockquote>{content}</blockquote>",
         ]
-        if tags:
-            lines.append(f"🏷 标签：{tags}")
-        lines.extend(
-            [
-                "━━━━━━━━━━━━━━",
-                content,
-                "━━━━━━━━━━━━━━",
-                f"🕒 更新于：{updated}",
-            ]
-        )
+        meta_parts = [p for p in (tag_str, updated_date) if p]
+        if meta_parts:
+            lines.append(f"<i>{'  ·  '.join(meta_parts)}</i>")
         return "\n".join(lines)
 
     def format_event_reminder(self, ev: dict, is_test: bool = False) -> tuple[str, Optional[dict]]:
@@ -265,45 +273,54 @@ class TelegramEngine:
         ev_date = parse_date_safe(ev["event_date"], today)
         diff_days = (ev_date - today).days
 
-        if diff_days > 0:
-            due_badge = f"（还有 {diff_days} 天）"
-        elif diff_days == 0:
-            due_badge = "（⚠️ 就是今天！）"
+        if diff_days == 0:
+            due_headline = "🔥 <b>今天到期</b>"
+        elif diff_days == 1:
+            due_headline = "⚠️ <b>明天到期</b>"
+        elif diff_days > 1:
+            due_headline = f"⏳ <b>还有 {diff_days} 天</b>"
         else:
-            due_badge = f"（已逾期 {abs(diff_days)} 天）"
+            due_headline = f"🚨 <b>已逾期 {abs(diff_days)} 天</b>"
 
-        header = "🧪 <b>【测试提醒】</b>" if is_test else "🔔 <b>【事件周期提醒】</b>"
+        cat = (ev.get("category") or "未来计划").strip()
+        cat_icon = get_category_icon(cat)
+        test_prefix = "[测试] " if is_test else ""
         name = html.escape(ev["name"])
         ev_cycle = html.escape(format_event_cycle_text(ev))
         rem_cycle = html.escape(format_remind_cycle_text(ev))
-        cost_str = html.escape(format_cost_text(ev))
         url = (ev.get("url") or "").strip()
         notes = html.escape(ev.get("notes") or "")
 
         lines = [
-            f"{header} {name}",
-            "━━━━━━━━━━━━━━",
-            f"📅 目标日期：<b>{html.escape(ev['event_date'])}</b> {due_badge}",
-            f"🔄 事件周期：{ev_cycle}",
-            f"⏰ 提醒周期：{rem_cycle}",
+            f"{cat_icon} <b>{test_prefix}{html.escape(cat)}  ·  {name}</b>",
+            f"{due_headline}（{html.escape(ev['event_date'])}）",
+            "",
         ]
+
+        detail_lines = []
         if ev.get("cost"):
-            lines.append(f"💰 费用：<b>{cost_str}</b>")
-        if url:
-            lines.append(f"🌐 网址：{html.escape(url)}")
+            cost_str = html.escape(format_cost_text(ev))
+            detail_lines.append(f"费用：<b>{cost_str}</b>  ·  {ev_cycle}")
+        else:
+            detail_lines.append(f"周期：{ev_cycle}（{rem_cycle}）")
+
         if notes:
-            lines.append(f"📝 备注：{notes}")
+            detail_lines.append(f"备注：{notes}")
+        if url and (url.startswith("http://") or url.startswith("https://")):
+            detail_lines.append(f"链接：<a href=\"{html.escape(url)}\">点击打开官网 ↗</a>")
+
+        lines.append("<blockquote>" + "\n".join(detail_lines) + "</blockquote>")
 
         buttons = []
         if url and (url.startswith("http://") or url.startswith("https://")):
-            buttons.append([{"text": "🌐 打开事件网址", "url": url}])
+            buttons.append([{"text": "🌐 打开网址", "url": url}])
 
         action_row = []
         if ev.get("event_cycle_unit") != "once":
-            action_row.append({"text": "✅ 本期已办 / 顺延下期", "callback_data": f"ev_done:{ev['id']}"})
+            action_row.append({"text": "✅ 已办 · 顺延下期", "callback_data": f"ev_done:{ev['id']}"})
         else:
-            action_row.append({"text": "✅ 标记已完成", "callback_data": f"ev_done:{ev['id']}"})
-        action_row.append({"text": "💤 3小时后再提醒", "callback_data": f"ev_snooze:{ev['id']}"})
+            action_row.append({"text": "✅ 标记完成", "callback_data": f"ev_done:{ev['id']}"})
+        action_row.append({"text": "💤 3小时后提醒", "callback_data": f"ev_snooze:{ev['id']}"})
         buttons.append(action_row)
 
         return "\n".join(lines), {"inline_keyboard": buttons}
@@ -321,62 +338,56 @@ class TelegramEngine:
         p_cur = dash["primary_currency"]
         sym = CURRENCY_SYMBOLS.get(p_cur, f"{p_cur} ")
 
-        lines = [
-            "💰 <b>我的存款金库总览</b>",
-            "━━━━━━━━━━━━━━",
-            f"🏦 总存款净值：<b>{sym}{dash['total_net_worth']:,.2f}</b> ({p_cur})",
-        ]
-
-        if len(dash["by_currency"]) > 1:
-            cur_parts = []
-            for item in dash["by_currency"]:
-                c_sym = CURRENCY_SYMBOLS.get(item["currency"], "")
-                cur_parts.append(f"{c_sym}{item['balance']:,.2f} {item['currency']}")
-            lines.append("🌐 分币种：" + " ｜ ".join(cur_parts))
-
         m_net = dash["this_month"]["net"]
         y_net = dash["this_year"]["net"]
         m_sign = "+" if m_net >= 0 else ""
         y_sign = "+" if y_net >= 0 else ""
-        lines.append(f"📈 本月净存入：<b>{m_sign}{sym}{m_net:,.2f}</b>")
-        lines.append(f"📅 本年净存入：<b>{y_sign}{sym}{y_net:,.2f}</b>")
+
+        lines = [
+            "💰 <b>存款金库总览</b>",
+            f"总净值：<b>{sym}{dash['total_net_worth']:,.2f}</b> {p_cur}",
+            "",
+        ]
+
+        kpi_lines = [
+            f"本月净存：<b>{m_sign}{sym}{m_net:,.2f}</b>",
+            f"本年净存：<b>{y_sign}{sym}{y_net:,.2f}</b>",
+        ]
+        if len(dash["by_currency"]) > 1:
+            cur_parts = [
+                f"{CURRENCY_SYMBOLS.get(i['currency'], '')}{i['balance']:,.2f} {i['currency']}"
+                for i in dash["by_currency"]
+            ]
+            kpi_lines.append("分币种：" + "  |  ".join(cur_parts))
         if dash["annual_interest"] > 0:
-            lines.append(
-                f"🌱 预计年化利息：{sym}{dash['annual_interest']:,.2f}/年（约 {sym}{dash['monthly_interest']:,.2f}/月）"
-            )
+            kpi_lines.append(f"预计利息：{sym}{dash['annual_interest']:,.0f}/年（约 {sym}{dash['monthly_interest']:,.0f}/月）")
+        lines.append("<blockquote>" + "\n".join(kpi_lines) + "</blockquote>")
 
         if dash["accounts"]:
-            lines.append("\n🗂 <b>账户余额明细：</b>")
+            lines.append("\n<b>账户明细</b>")
             for acc in dash["accounts"][:15]:
                 a_sym = CURRENCY_SYMBOLS.get(acc["currency"], "")
-                excl = " <i>(不计总计)</i>" if not acc.get("include_in_total", 1) else ""
+                excl = " <i>(未计总)</i>" if not acc.get("include_in_total", 1) else ""
                 lines.append(
-                    f"• <b>{html.escape(acc['name'])}</b> [{html.escape(acc['category'])}]："
-                    f"<code>{a_sym}{float(acc['balance']):,.2f}</code> {acc['currency']}{excl}"
+                    f"• {html.escape(acc['name'])}  <code>{a_sym}{float(acc['balance']):,.2f}</code> {acc['currency']}{excl}"
                 )
         else:
-            lines.append("\n📭 暂未创建存款账户（可在网页添加，或直接发 <code>/save +1000 工资</code> 自动建账）")
+            lines.append("\n<i>暂未创建账户，发送 /save +1000 工资 可自动建账</i>")
 
         if dash["goals"]:
-            lines.append("\n🎯 <b>攒钱目标进度：</b>")
-            for g in dash["goals"][:8]:
+            lines.append("\n<b>目标进度</b>")
+            for g in dash["goals"][:6]:
                 g_sym = CURRENCY_SYMBOLS.get(g["currency"], "")
                 pct = max(0.0, float(g["progress_pct"]))
                 filled = max(0, min(10, int(round(pct / 10.0))))
-                bar = "█" * filled + "░" * (10 - filled)
-                done_icon = "✅" if g["is_completed"] else "🏃"
+                bar = "▓" * filled + "░" * (10 - filled)
+                icon = "✅" if g["is_completed"] else "•"
                 lines.append(
-                    f"{done_icon} <b>{html.escape(g['name'])}</b>\n"
-                    f"   <code>[{bar}]</code> <b>{pct:.1f}%</b> "
-                    f"({g_sym}{g['current_amount']:,.0f} / {g_sym}{g['target_amount']:,.0f})"
+                    f"{icon} {html.escape(g['name'])}  <code>{bar}</code> <b>{pct:.0f}%</b> "
+                    f"({g_sym}{g['current_amount']:,.0f}/{g_sym}{g['target_amount']:,.0f})"
                 )
 
-        lines.extend(
-            [
-                "━━━━━━━━━━━━━━",
-                "💡 快捷记账：<code>/save +2000 工资</code> ｜ <code>/save -300 支取</code> ｜ <code>/save =50000 @账户名 校准</code>",
-            ]
-        )
+        lines.append("\n<i>快捷记账：<code>/save +2000 工资</code>  或  <code>/save -300 支取</code></i>")
         return "\n".join(lines)
 
     def send_backup_to_telegram(self) -> dict:
@@ -467,16 +478,19 @@ class TelegramEngine:
         # Commands
         if lower_text in ("/start", "/help", "帮助"):
             help_msg = (
-                "👋 <b>欢迎使用 TeleMemo 随身便签·事件·存款管家</b>\n"
-                "━━━━━━━━━━━━━━\n"
-                "🔹 <b>查询便签</b>：直接发送便签的 <b>UID</b>（例如发送 <code>wifi</code>），立即返回便签内容！\n"
-                "🔹 /list — 查看所有已保存便签的 UID 列表\n"
-                "🔹 /events — 查看所有事件、费用及下次提醒时间\n"
-                "🔹 /money — 查看总存款净值、各账户余额与攒钱目标进度\n"
-                "🔹 <code>/save +金额 备注</code> — 快捷记一笔存款（支持 <code>+存入</code> / <code>-支取</code> / <code>=校准余额</code>，可用 <code>@账户名</code> 指定账户）\n"
-                "🔹 <code>/add UID 内容</code> — 在聊天窗快速新增或更新便签\n"
-                "🔹 /backup — 导出完整备份 JSON 文件到当前对话\n"
-                "🔹 <b>一键迁移恢复</b>：将备份 <code>.json</code> 文件发送给我（附言 <code>/restore</code>）即可一键替换恢复数据！"
+                "👋 <b>TeleMemo 随身管家</b>\n\n"
+                "<b>📝 随身便签</b>\n"
+                "<blockquote>• 直接发送 <b>UID</b>（如 <code>wifi</code>）立即取回内容\n"
+                "• /list — 查看全部便签目录\n"
+                "• <code>/add UID 内容</code> — 快速新建或更新便签</blockquote>\n\n"
+                "<b>🗓 事件提醒</b>\n"
+                "<blockquote>• /events — 按分组查看近期到期与提醒事项</blockquote>\n\n"
+                "<b>💰 存款金库</b>\n"
+                "<blockquote>• /money — 查看总存款与攒钱目标\n"
+                "• <code>/save +2000 工资</code> — 快捷存入（<code>-</code>支取 / <code>=</code>校准，可加 <code>@账户名</code>）</blockquote>\n\n"
+                "<b>📦 备份迁移</b>\n"
+                "<blockquote>• /backup — 导出完整备份文件\n"
+                "• 发送备份 <code>.json</code> 并附言 <code>/restore</code> 一键恢复</blockquote>"
             )
             self.send_message(help_msg, chat_id=chat_id)
             return
@@ -544,12 +558,11 @@ class TelegramEngine:
                     tz=tz,
                 )
                 self.send_message(
-                    f"✅ <b>{action_title}！</b>\n"
-                    f"🏦 账户：<b>{html.escape(rec['account_name'])}</b>\n"
-                    f"💵 本笔变动：<b>{delta_sign}{a_sym}{rec['delta']:,.2f}</b> {rec['currency']}\n"
-                    f"💳 该账户最新余额：<b>{a_sym}{rec['balance_after']:,.2f}</b> {rec['currency']}\n"
-                    f"━━━━━━━━━━━━━━\n"
-                    f"💰 当前总存款净值：<b>{p_sym}{dash['total_net_worth']:,.2f}</b> ({dash['primary_currency']})",
+                    f"✅ <b>{action_title}</b>\n\n"
+                    f"<blockquote>账户：<b>{html.escape(rec['account_name'])}</b>\n"
+                    f"变动：<b>{delta_sign}{a_sym}{rec['delta']:,.2f}</b> {rec['currency']}\n"
+                    f"余额：<b>{a_sym}{rec['balance_after']:,.2f}</b> {rec['currency']}</blockquote>\n"
+                    f"当前总净值：<b>{p_sym}{dash['total_net_worth']:,.2f}</b> {dash['primary_currency']}",
                     chat_id=chat_id,
                 )
             except Exception as e:
@@ -567,25 +580,30 @@ class TelegramEngine:
         if lower_text in ("/list", "list", "列表", "便签"):
             memos = self.db.list_memos()
             if not memos:
-                self.send_message("📭 当前还没有保存任何便签。可以在网页端添加，或发送 <code>/add UID 内容</code> 创建。", chat_id=chat_id)
+                self.send_message("📭 还没有保存任何便签。可在网页端新建，或发 <code>/add UID 内容</code> 创建。", chat_id=chat_id)
                 return
-            lines = [f"📚 <b>便签列表（共 {len(memos)} 条）</b>", "点击下方按钮或直接发送 UID 获取内容：", "━━━━━━━━━━━━━━"]
+            item_lines = []
             kb_rows = []
             cur_row = []
-            for idx, m in enumerate(memos[:30], 1):
-                pin = "📌 " if m.get("pinned") else "▫️ "
-                uid_esc = html.escape(m["uid"])
-                title_esc = html.escape(m["title"])
-                lines.append(f"{pin}<code>{uid_esc}</code> — {title_esc}")
+            for m in memos[:30]:
+                pin = "📌 " if m.get("pinned") else "• "
+                item_lines.append(f"{pin}<code>{html.escape(m['uid'])}</code>  {html.escape(m['title'])}")
                 if len(m["uid"].encode("utf-8")) <= 48 and len(kb_rows) < 8:
-                    cur_row.append({"text": f"📄 {m['uid'][:16]}", "callback_data": f"memo:{m['uid']}"})
+                    cur_row.append({"text": f"{m['uid'][:16]}", "callback_data": f"memo:{m['uid']}"})
                     if len(cur_row) == 3:
                         kb_rows.append(cur_row)
                         cur_row = []
             if cur_row:
                 kb_rows.append(cur_row)
+
+            lines = [
+                f"📚 <b>便签目录</b>（共 {len(memos)} 条）",
+                "",
+                "<blockquote>" + "\n".join(item_lines) + "</blockquote>",
+                "<i>直接发送 UID 或点击下方按钮查看</i>",
+            ]
             if len(memos) > 30:
-                lines.append(f"<i>… 还有 {len(memos) - 30} 条，请在网页端查看全部</i>")
+                lines.append(f"<i>（仅展示前 30 条，其余请在网页端查看）</i>")
             markup = {"inline_keyboard": kb_rows} if kb_rows else None
             self.send_message("\n".join(lines), chat_id=chat_id, reply_markup=markup)
             return
@@ -595,20 +613,56 @@ class TelegramEngine:
             if not events:
                 self.send_message("📭 当前还没有添加任何事件提醒。", chat_id=chat_id)
                 return
-            lines = [f"🗓 <b>事件提醒列表（共 {len(events)} 个）</b>", "━━━━━━━━━━━━━━"]
-            for ev in events[:20]:
-                status_icon = "🟢" if ev["enabled"] else "⏸"
-                next_str = "已暂停/已结束"
-                if ev["enabled"] and ev.get("next_remind_at"):
-                    next_str = datetime.datetime.fromtimestamp(ev["next_remind_at"], tz=tz).strftime(
-                        "%Y-%m-%d %H:%M"
+
+            today = datetime.datetime.now(tz=tz).date()
+            active_evs = [e for e in events if e["enabled"]]
+            paused_count = len(events) - len(active_evs)
+
+            # Group active events by category in clean preferred order
+            preferred_order = ["手机号到期", "VPS续费", "软件订阅", "生活账单", "未来计划", "其他事项"]
+            grouped: dict[str, list[dict]] = {}
+            for ev in active_evs:
+                cat = (ev.get("category") or "未来计划").strip()
+                grouped.setdefault(cat, []).append(ev)
+
+            ordered_cats = [c for c in preferred_order if c in grouped] + [
+                c for c in grouped if c not in preferred_order
+            ]
+
+            lines = [f"🗓 <b>事件提醒总览</b>（启用 {len(active_evs)} 项）"]
+            if not active_evs:
+                lines.append("\n<i>当前所有事件均处于暂停状态。</i>")
+
+            for cat in ordered_cats:
+                cat_list = sorted(grouped[cat], key=lambda x: x["event_date"])
+                icon = get_category_icon(cat)
+                lines.append(f"\n<b>{icon} {html.escape(cat)}</b>")
+                cat_items = []
+                for ev in cat_list[:12]:
+                    ev_d = parse_date_safe(ev["event_date"], today)
+                    days = (ev_d - today).days
+                    if days == 0:
+                        d_str = "<b>🔥今天</b>"
+                    elif days == 1:
+                        d_str = "<b>⚠️明天</b>"
+                    elif days < 0:
+                        d_str = f"<b>逾{abs(days)}天</b>"
+                    elif days <= 7:
+                        d_str = f"<b>{days}天后</b>"
+                    else:
+                        d_str = f"{days}天后"
+                    short_date = html.escape(ev["event_date"][5:])
+                    cost_part = ""
+                    if ev.get("cost"):
+                        sym = CURRENCY_SYMBOLS.get(ev.get("currency") or "CNY", "")
+                        cost_part = f" · {sym}{html.escape(str(ev['cost']))}"
+                    cat_items.append(
+                        f"• <b>{html.escape(ev['name'])}</b> — {d_str} ({short_date}){cost_part}"
                     )
-                cost_part = f" ｜ 💰 {html.escape(format_cost_text(ev))}" if ev.get("cost") else ""
-                lines.append(
-                    f"{status_icon} <b>{html.escape(ev['name'])}</b>\n"
-                    f"   📅 目标日：{html.escape(ev['event_date'])} ({html.escape(format_event_cycle_text(ev))}){cost_part}\n"
-                    f"   🔔 下次提醒：{next_str}"
-                )
+                lines.append("<blockquote>" + "\n".join(cat_items) + "</blockquote>")
+
+            if paused_count > 0:
+                lines.append(f"\n<i>另有 {paused_count} 项已暂停事件未展开</i>")
             self.send_message("\n".join(lines), chat_id=chat_id)
             return
 
