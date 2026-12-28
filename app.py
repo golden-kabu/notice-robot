@@ -5,13 +5,16 @@ TeleMemo Hub — 随身便签 + 周期事件 Telegram 提醒管家
 """
 
 import datetime
-import hashlib
 import hmac
 import json
 import mimetypes
 import os
+import queue
 import re
+import ssl
 import sys
+import threading
+import time
 import traceback
 import urllib.parse
 from http import HTTPStatus
@@ -26,15 +29,63 @@ from core.telegram_bot import (
     format_event_cycle_text,
     format_remind_cycle_text,
 )
+from core.vault import MAX_UPLOAD_BYTES, login_guard, vault
 
 STATIC_DIR = BASE_DIR / "static"
 
+SECURITY_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' blob: data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
+
+
+class TransferEventBus:
+    """Thread-safe in-process pub/sub hub for instant SSE Phone <-> PC synchronization."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._subscribers: set[queue.Queue] = set()
+
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue):
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event_type: str, payload: dict):
+        msg = json.dumps({"type": event_type, **payload}, ensure_ascii=False)
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(msg)
+                except Exception:
+                    pass
+
+
+transfer_bus = TransferEventBus()
+
+
+class TeleMemoHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
 
 def make_auth_token(password: str) -> str:
-    if not password:
-        return ""
-    secret = f"tele-memo-hub-v1:{password}".encode("utf-8")
-    return hmac.new(secret, b"session-auth", hashlib.sha256).hexdigest()
+    return vault.derive_session_token(password)
 
 
 def safe_compare(a: str, b: str) -> bool:
@@ -76,9 +127,38 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
             return
         sys.stdout.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
 
+    def _client_ip(self) -> str:
+        peer = self.client_address[0] if self.client_address else "unknown"
+        if peer in ("127.0.0.1", "::1"):
+            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if xff:
+                return xff
+            xri = (self.headers.get("X-Real-IP") or "").strip()
+            if xri:
+                return xri
+        return peer
+
+    def _is_https_request(self) -> bool:
+        peer = self.client_address[0] if self.client_address else ""
+        if peer in ("127.0.0.1", "::1"):
+            proto = (self.headers.get("X-Forwarded-Proto") or "").lower().strip()
+            if proto == "https":
+                return True
+        return isinstance(getattr(self, "connection", None), ssl.SSLSocket)
+
+    def _send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", SECURITY_CSP)
+        if self._is_https_request():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
     def _send_json(self, status: int, data: dict, extra_headers: dict = None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        self._send_security_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -87,6 +167,32 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _handle_sse_stream(self):
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        q = transfer_bus.subscribe()
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = q.get(timeout=20.0)
+                    payload = f"data: {msg}\n\n".encode("utf-8")
+                except queue.Empty:
+                    payload = b": ping\n\n"
+                self.wfile.write(payload)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            transfer_bus.unsubscribe(q)
 
     def _read_json_body(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
@@ -139,6 +245,7 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
 
         content = target.read_bytes()
         self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-cache")
@@ -165,6 +272,7 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "auth_required": bool(pwd),
                         "authenticated": self._is_authenticated(qs),
+                        "is_https": self._is_https_request(),
                     },
                 )
                 return
@@ -175,6 +283,48 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
 
             tz = config.get_timezone()
 
+            if path == "/api/transfer/stream":
+                self._handle_sse_stream()
+                return
+
+            if path == "/api/transfers":
+                self._send_json(200, {"ok": True, "transfers": db.list_transfers()})
+                return
+
+            m_att = re.fullmatch(r"/api/attachments/([A-Za-z0-9_-]+)", path)
+            if m_att:
+                att_id = m_att.group(1)
+                att = db.get_attachment_raw(att_id)
+                if not att:
+                    self._send_json(404, {"ok": False, "error": "附件不存在或已过期销毁"})
+                    return
+                try:
+                    raw = vault.read_blob(att["storage_name"])
+                except (FileNotFoundError, ValueError) as e:
+                    self._send_json(404, {"ok": False, "error": str(e)})
+                    return
+
+                force_dl = (qs.get("download") or ["0"])[0] == "1"
+                is_safe_inline_img = (
+                    (not att["is_e2ee"])
+                    and (not force_dl)
+                    and bool(att["is_image"])
+                    and (att["mime_type"] in db.SAFE_IMAGE_MIMES)
+                )
+                ctype = att["mime_type"] if is_safe_inline_img else "application/octet-stream"
+                disp_type = "inline" if is_safe_inline_img else "attachment"
+                encoded_name = urllib.parse.quote(att["orig_name"])
+
+                self.send_response(HTTPStatus.OK)
+                self._send_security_headers()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Disposition", f"{disp_type}; filename*=UTF-8''{encoded_name}")
+                self.send_header("Cache-Control", "private, no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             if path == "/api/overview":
                 refresh_bot = (qs.get("refresh_bot") or ["0"])[0] == "1"
                 memos = db.list_memos()
@@ -182,6 +332,7 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 active_events = [e for e in events if e["enabled"]]
                 soon_events = [e for e in active_events if 0 <= e["days_left"] <= 7]
                 s_dash = db.get_savings_dashboard(tz=tz)
+                transfers = db.list_transfers(limit=200)
                 now_local = datetime.datetime.now(tz=tz)
                 self._send_json(
                     200,
@@ -192,12 +343,14 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                             "events_total": len(events),
                             "events_active": len(active_events),
                             "events_due_soon": len(soon_events),
+                            "transfers_total": len(transfers),
                             "savings_net_worth": s_dash["total_net_worth"],
                             "savings_currency": s_dash["primary_currency"],
                             "savings_accounts": s_dash["accounts_count"],
                         },
                         "server_time": now_local.strftime("%Y-%m-%d %H:%M"),
                         "tz_offset": config.get_tz_offset_hours(),
+                        "is_https": self._is_https_request(),
                         "bot_status": bot_engine.get_status(refresh=refresh_bot),
                         "logs": db.list_logs(limit=20),
                     },
@@ -289,6 +442,65 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         try:
+            # Binary attachment upload handled before JSON body parsing
+            if path == "/api/attachments":
+                if not self._is_authenticated(qs):
+                    self._send_json(401, {"ok": False, "error": "未授权，请先登录"})
+                    return
+                tz = config.get_timezone()
+                owner_type = (qs.get("owner_type") or [""])[0].strip()
+                owner_id_str = (qs.get("owner_id") or [""])[0].strip()
+                if owner_type not in ("memo", "transfer") or not owner_id_str.isdigit():
+                    self._send_json(400, {"ok": False, "error": "缺少有效的附件归属参数 (owner_type/owner_id)"})
+                    return
+                owner_id = int(owner_id_str)
+                if owner_type == "memo" and not db.get_memo_by_id(owner_id):
+                    self._send_json(404, {"ok": False, "error": "目标便签不存在"})
+                    return
+                if owner_type == "transfer" and not db.get_transfer(owner_id):
+                    self._send_json(404, {"ok": False, "error": "目标传输记录不存在"})
+                    return
+
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    self._send_json(400, {"ok": False, "error": "不能上传空文件"})
+                    return
+                if length > MAX_UPLOAD_BYTES:
+                    self._send_json(
+                        413, {"ok": False, "error": f"单个文件体积不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB"}
+                    )
+                    return
+
+                raw_bytes = self.rfile.read(length)
+                orig_name = urllib.parse.unquote(self.headers.get("X-File-Name") or "file.bin")
+                mime_type = (
+                    self.headers.get("X-File-Mime")
+                    or self.headers.get("Content-Type")
+                    or "application/octet-stream"
+                )
+                is_e2ee = (self.headers.get("X-Is-E2EE") or "0").strip() == "1"
+                e2ee_meta = urllib.parse.unquote(self.headers.get("X-E2EE-Meta") or "")
+                img_hdr = self.headers.get("X-Is-Image")
+                is_img_override = None
+                if img_hdr is not None:
+                    # Only honor image hint if MIME is in safe raster allowlist (never SVG)
+                    clean_m = str(mime_type).strip().lower().split(";")[0]
+                    is_img_override = (img_hdr.strip() == "1") and (clean_m in db.SAFE_IMAGE_MIMES)
+
+                att = db.add_attachment(
+                    owner_type=owner_type,
+                    owner_id=owner_id,
+                    orig_name=orig_name,
+                    mime_type=mime_type,
+                    raw_bytes=raw_bytes,
+                    tz=tz,
+                    is_e2ee=is_e2ee,
+                    e2ee_meta=e2ee_meta,
+                    is_image_override=is_img_override,
+                )
+                self._send_json(201, {"ok": True, "attachment": att})
+                return
+
             body = self._read_json_body()
 
             if path == "/api/auth/login":
@@ -296,11 +508,31 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 if not pwd:
                     self._send_json(200, {"ok": True, "token": ""})
                     return
+                client_ip = self._client_ip()
+                locked_rem = login_guard.check_locked(client_ip)
+                if locked_rem > 0:
+                    mins = max(1, (locked_rem + 59) // 60)
+                    self._send_json(
+                        429,
+                        {"ok": False, "error": f"密码错误次数过多，当前 IP 已安全锁定，请约 {mins} 分钟后再试"},
+                    )
+                    return
+
                 entered = str(body.get("password") or "")
                 if safe_compare(entered, pwd):
+                    login_guard.record_success(client_ip)
                     self._send_json(200, {"ok": True, "token": make_auth_token(pwd)})
                 else:
-                    self._send_json(403, {"ok": False, "error": "密码错误，请重试"})
+                    left, lock_sec = login_guard.record_failure(client_ip)
+                    tz = config.get_timezone()
+                    db.add_log("auth", f"网页登录密码错误 (IP: {client_ip}, 剩余尝试: {left})", "warn", tz=tz)
+                    if lock_sec > 0:
+                        self._send_json(
+                            429,
+                            {"ok": False, "error": f"连续密码错误已达上限，当前 IP 已锁定 {lock_sec // 60} 分钟"},
+                        )
+                    else:
+                        self._send_json(403, {"ok": False, "error": f"密码错误，还可尝试 {left} 次"})
                 return
 
             if not self._is_authenticated(qs):
@@ -309,13 +541,68 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
 
             tz = config.get_timezone()
 
+            # ---------------- REAL-TIME TRANSFERS ----------------
+
+            if path == "/api/transfers":
+                tr = db.create_transfer(body, tz=tz)
+                memo = None
+                if not body.get("defer_publish"):
+                    if body.get("save_to_memo") and not tr["is_e2ee"]:
+                        memo = db.promote_transfer_to_memo(tr["id"], body.get("memo_opts") or {}, tz=tz)
+                        tr = db.get_transfer(tr["id"])
+                    transfer_bus.publish("created", {"transfer": tr})
+                self._send_json(201, {"ok": True, "transfer": tr, "memo": memo})
+                return
+
+            m_tr_fin = re.fullmatch(r"/api/transfers/(\d+)/finalize", path)
+            if m_tr_fin:
+                tid = int(m_tr_fin.group(1))
+                tr = db.get_transfer(tid)
+                if not tr:
+                    self._send_json(404, {"ok": False, "error": "传输记录不存在"})
+                    return
+                memo = None
+                if body.get("save_to_memo") and not tr["is_e2ee"]:
+                    memo = db.promote_transfer_to_memo(tid, body.get("memo_opts") or {}, tz=tz)
+                    tr = db.get_transfer(tid)
+                transfer_bus.publish("created", {"transfer": tr})
+                self._send_json(200, {"ok": True, "transfer": tr, "memo": memo})
+                return
+
+            m_tr_prom = re.fullmatch(r"/api/transfers/(\d+)/promote", path)
+            if m_tr_prom:
+                tid = int(m_tr_prom.group(1))
+                memo = db.promote_transfer_to_memo(tid, body, tz=tz)
+                tr = db.get_transfer(tid)
+                if tr:
+                    transfer_bus.publish("updated", {"transfer": tr})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "memo": memo,
+                        "transfer": tr,
+                        "message": f"已存入 TeleMemo 随身便签 [{memo['uid']}]！",
+                    },
+                )
+                return
+
+            m_tr_burn = re.fullmatch(r"/api/transfers/(\d+)/burn", path)
+            if m_tr_burn:
+                tid = int(m_tr_burn.group(1))
+                deleted = db.delete_transfer(tid)
+                if deleted:
+                    transfer_bus.publish("deleted", {"ids": [tid]})
+                self._send_json(200, {"ok": True, "burned": deleted})
+                return
+
             # Create Memo
             if path == "/api/memos":
                 memo = db.create_memo(body, tz=tz)
                 self._send_json(201, {"ok": True, "memo": memo})
                 return
 
-            # Push Memo to Telegram
+            # Push Memo to Telegram (including images & files)
             m_push = re.fullmatch(r"/api/memos/(\d+)/push", path)
             if m_push:
                 memo_id = int(m_push.group(1))
@@ -323,9 +610,10 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 if not memo:
                     self._send_json(404, {"ok": False, "error": "便签不存在"})
                     return
-                bot_engine.send_message(bot_engine.format_memo_message(memo))
-                db.add_log("memo", f"网页端推送便签到 Telegram: {memo['uid']}", "ok", tz=tz)
-                self._send_json(200, {"ok": True, "message": f"便签 [{memo['uid']}] 已发送到你的 Telegram！"})
+                sent_atts = bot_engine.send_memo_with_attachments(memo)
+                db.add_log("memo", f"网页端推送便签到 Telegram: {memo['uid']} (含 {sent_atts} 个附件)", "ok", tz=tz)
+                att_tip = f"（含 {sent_atts} 个附件）" if sent_atts else ""
+                self._send_json(200, {"ok": True, "message": f"便签 [{memo['uid']}]{att_tip} 已发送到你的 Telegram！"})
                 return
 
             # Create Event
@@ -527,6 +815,27 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             tz = config.get_timezone()
 
+            if path == "/api/transfers":
+                count = db.clear_all_transfers()
+                transfer_bus.publish("cleared", {})
+                self._send_json(200, {"ok": True, "cleared": count})
+                return
+
+            m_tr = re.fullmatch(r"/api/transfers/(\d+)", path)
+            if m_tr:
+                tid = int(m_tr.group(1))
+                deleted = db.delete_transfer(tid)
+                if deleted:
+                    transfer_bus.publish("deleted", {"ids": [tid]})
+                self._send_json(200, {"ok": deleted})
+                return
+
+            m_att = re.fullmatch(r"/api/attachments/([A-Za-z0-9_-]+)", path)
+            if m_att:
+                deleted = db.delete_attachment(m_att.group(1))
+                self._send_json(200, {"ok": deleted})
+                return
+
             m_memo = re.fullmatch(r"/api/memos/(\d+)", path)
             if m_memo:
                 memo = db.update_memo(int(m_memo.group(1)), body, tz=tz)
@@ -569,6 +878,27 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
 
         try:
             tz = config.get_timezone()
+            if path == "/api/transfers":
+                count = db.clear_all_transfers()
+                transfer_bus.publish("cleared", {})
+                self._send_json(200, {"ok": True, "cleared": count})
+                return
+
+            m_tr = re.fullmatch(r"/api/transfers/(\d+)", path)
+            if m_tr:
+                tid = int(m_tr.group(1))
+                deleted = db.delete_transfer(tid)
+                if deleted:
+                    transfer_bus.publish("deleted", {"ids": [tid]})
+                self._send_json(200, {"ok": deleted})
+                return
+
+            m_att = re.fullmatch(r"/api/attachments/([A-Za-z0-9_-]+)", path)
+            if m_att:
+                deleted = db.delete_attachment(m_att.group(1))
+                self._send_json(200, {"ok": deleted})
+                return
+
             m_memo = re.fullmatch(r"/api/memos/(\d+)", path)
             if m_memo:
                 deleted = db.delete_memo(int(m_memo.group(1)))
@@ -606,6 +936,21 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": str(e)})
 
 
+def _start_transfer_sweeper(stop_event: threading.Event):
+    def _loop():
+        while not stop_event.wait(25.0):
+            try:
+                removed = db.purge_expired_transfers()
+                if removed:
+                    transfer_bus.publish("deleted", {"ids": removed})
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_loop, daemon=True, name="transfer-expiry-sweeper")
+    t.start()
+    return t
+
+
 def run_server():
     host = config.get("HOST", "0.0.0.0").strip() or "0.0.0.0"
     try:
@@ -613,17 +958,32 @@ def run_server():
     except ValueError:
         port = 8080
 
-    # Ensure event schedules are aligned on boot
+    # Ensure event schedules are aligned on boot & clean expired transfers
     db.recalculate_all_schedules(config.get_timezone())
+    db.purge_expired_transfers()
 
     # Start Telegram Bot long-polling & reminder scheduler threads
     bot_engine.start_background_workers()
+    sweeper_stop = threading.Event()
+    _start_transfer_sweeper(sweeper_stop)
 
-    server = ThreadingHTTPServer((host, port), TeleMemoHandler)
+    server = TeleMemoHTTPServer((host, port), TeleMemoHandler)
+
+    # Optional native HTTPS when TLS_CERT and TLS_KEY are configured
+    tls_cert = config.get("TLS_CERT", "").strip()
+    tls_key = config.get("TLS_KEY", "").strip()
+    scheme = "http"
+    if tls_cert and tls_key and Path(tls_cert).exists() and Path(tls_key).exists():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+
     display_host = "127.0.0.1" if host == "0.0.0.0" else host
     print("=" * 56)
-    print("  🚀 TeleMemo Hub 已启动 (便签 & 周期事件 Telegram 管家)")
-    print(f"  🌐 本地访问地址: http://{display_host}:{port}")
+    print("  🚀 TeleMemo Hub 已启动 (便签 · 极速互传 · 周期事件 · 存款)")
+    print(f"  🌐 本地访问地址: {scheme}://{display_host}:{port}")
     print(f"  🤖 Telegram 账号绑定 ID: {config.get('TELEGRAM_CHAT_ID') or '未配置'}")
     print("=" * 56)
 
@@ -632,6 +992,7 @@ def run_server():
     except KeyboardInterrupt:
         print("\n正在安全关闭服务...")
     finally:
+        sweeper_stop.set()
         bot_engine.stop()
         server.server_close()
 

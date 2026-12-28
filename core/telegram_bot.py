@@ -11,6 +11,7 @@ from typing import Optional
 
 from core.config import ConfigManager, config
 from core.db import Database, db, parse_date_safe
+from core.vault import vault
 
 UNIT_LABELS = {
     "once": "一次性",
@@ -155,7 +156,21 @@ class TelegramEngine:
             self._last_error = str(e)
             raise
 
-    def send_document(self, chat_id: str, filename: str, content_bytes: bytes, caption: str = "") -> dict:
+    @staticmethod
+    def _safe_filename(filename: str) -> str:
+        clean = str(filename or "file.bin").replace("\r", "").replace("\n", "").replace('"', "'")
+        return clean or "file.bin"
+
+    def _send_multipart_file(
+        self,
+        endpoint: str,
+        field_name: str,
+        chat_id: str,
+        filename: str,
+        content_bytes: bytes,
+        caption: str = "",
+        mime_type: str = "application/octet-stream",
+    ) -> dict:
         token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
         if not token:
             raise RuntimeError("未配置 TELEGRAM_BOT_TOKEN")
@@ -170,19 +185,21 @@ class TelegramEngine:
 
         add_field("chat_id", str(chat_id))
         if caption:
-            add_field("caption", caption)
+            add_field("caption", caption[:1000])
 
+        safe_name = self._safe_filename(filename)
+        safe_mime = str(mime_type or "application/octet-stream").replace("\r", "").replace("\n", "")
         parts.append(f"--{boundary}\r\n".encode("utf-8"))
         parts.append(
-            f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'.encode("utf-8")
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'.encode("utf-8")
         )
-        parts.append(b"Content-Type: application/json\r\n\r\n")
+        parts.append(f"Content-Type: {safe_mime}\r\n\r\n".encode("utf-8"))
         parts.append(content_bytes)
         parts.append(b"\r\n")
         parts.append(f"--{boundary}--\r\n".encode("utf-8"))
 
         body = b"".join(parts)
-        url = f"https://api.telegram.org/bot{token}/sendDocument"
+        url = f"https://api.telegram.org/bot{token}/{endpoint}"
         req = urllib.request.Request(
             url,
             data=body,
@@ -190,11 +207,35 @@ class TelegramEngine:
             method="POST",
         )
         opener = self._build_opener()
-        with opener.open(req, timeout=30) as resp:
+        with opener.open(req, timeout=60) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             if not res.get("ok"):
                 raise RuntimeError(res.get("description", "发送文件失败"))
             return res
+
+    def send_document(
+        self,
+        chat_id: str,
+        filename: str,
+        content_bytes: bytes,
+        caption: str = "",
+        mime_type: str = "application/octet-stream",
+    ) -> dict:
+        return self._send_multipart_file(
+            "sendDocument", "document", chat_id, filename, content_bytes, caption=caption, mime_type=mime_type
+        )
+
+    def send_photo(
+        self,
+        chat_id: str,
+        filename: str,
+        content_bytes: bytes,
+        caption: str = "",
+        mime_type: str = "image/jpeg",
+    ) -> dict:
+        return self._send_multipart_file(
+            "sendPhoto", "photo", chat_id, filename, content_bytes, caption=caption, mime_type=mime_type
+        )
 
     def download_telegram_file(self, file_id: str) -> bytes:
         token = self.cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -252,20 +293,84 @@ class TelegramEngine:
     def format_memo_message(self, memo: dict) -> str:
         uid = html.escape(memo["uid"])
         title = html.escape(memo["title"])
-        content = html.escape(memo["content"])
+        content = html.escape(memo.get("content") or "")
         raw_tags = [t.strip() for t in str(memo.get("tags") or "").replace("，", ",").split(",") if t.strip()]
         tag_str = " ".join(f"#{html.escape(t)}" for t in raw_tags)
         updated_date = html.escape(str(memo.get("updated_at") or "")[:16])
+        atts = memo.get("attachments") or []
 
-        lines = [
-            f"📌 <b>{title}</b>  <code>{uid}</code>",
-            "",
-            f"<blockquote>{content}</blockquote>",
-        ]
+        lines = [f"📌 <b>{title}</b>  <code>{uid}</code>"]
+        if content:
+            lines.append("")
+            lines.append(f"<blockquote>{content}</blockquote>")
+        if atts:
+            lines.append(f"📎 附带 <b>{len(atts)}</b> 个加密附件")
         meta_parts = [p for p in (tag_str, updated_date) if p]
         if meta_parts:
             lines.append(f"<i>{'  ·  '.join(meta_parts)}</i>")
         return "\n".join(lines)
+
+    def send_memo_with_attachments(self, memo: dict, chat_id: Optional[str] = None) -> int:
+        target = str(chat_id or self.cfg.get("TELEGRAM_CHAT_ID", "")).strip()
+        if not target:
+            raise RuntimeError("未配置目标 TELEGRAM_CHAT_ID")
+
+        self.send_message(self.format_memo_message(memo), chat_id=target)
+        raw_atts = self.db.list_attachments_raw("memo", memo["id"])
+        sent_count = 0
+        e2ee_count = 0
+
+        for att in raw_atts:
+            if att.get("is_e2ee"):
+                e2ee_count += 1
+                continue
+            try:
+                raw_bytes = vault.read_blob(att["storage_name"])
+            except Exception as e:
+                self.send_message(
+                    f"⚠️ 附件 <code>{html.escape(att['orig_name'])}</code> 读取失败：{html.escape(str(e))}",
+                    chat_id=target,
+                )
+                continue
+
+            caption = f"📎 [{memo['uid']}] {att['orig_name']}"
+            if len(raw_bytes) > 48 * 1024 * 1024:
+                self.send_message(
+                    f"⚠️ 附件 <code>{html.escape(att['orig_name'])}</code> 超过 Telegram Bot 50MB 限制，请前往网页端下载。",
+                    chat_id=target,
+                )
+                continue
+
+            if att.get("is_image") and len(raw_bytes) <= 10 * 1024 * 1024:
+                try:
+                    self.send_photo(
+                        target,
+                        att["orig_name"],
+                        raw_bytes,
+                        caption=caption,
+                        mime_type=att.get("mime_type") or "image/jpeg",
+                    )
+                    sent_count += 1
+                    continue
+                except Exception:
+                    # Fallback to document if Telegram rejects image dimensions/ratio
+                    pass
+
+            self.send_document(
+                target,
+                att["orig_name"],
+                raw_bytes,
+                caption=caption,
+                mime_type=att.get("mime_type") or "application/octet-stream",
+            )
+            sent_count += 1
+
+        if e2ee_count > 0:
+            self.send_message(
+                f"🔐 此便签另有 <b>{e2ee_count}</b> 个端到端加密附件，请前往 TeleMemo 网页端输入口令解密查看。",
+                chat_id=target,
+            )
+        return sent_count
 
     def format_event_reminder(self, ev: dict, is_test: bool = False) -> tuple[str, Optional[dict]]:
         tz = self.cfg.get_timezone()
@@ -407,7 +512,7 @@ class TelegramEngine:
             f"💰 存款账户：{s_acc_len} 个（流水 {s_rec_len} 笔）\n"
             f"💡 换服务器后，直接把此文件发回给机器人并附言 /restore 即可一键恢复！"
         )
-        res = self.send_document(target, filename, content_bytes, caption=caption)
+        res = self.send_document(target, filename, content_bytes, caption=caption, mime_type="application/json")
         self.db.add_log("backup", f"已发送备份文件 {filename} 到 Telegram", "ok", tz=tz)
         return res
 
@@ -587,7 +692,8 @@ class TelegramEngine:
             cur_row = []
             for m in memos[:30]:
                 pin = "📌 " if m.get("pinned") else "• "
-                item_lines.append(f"{pin}<code>{html.escape(m['uid'])}</code>  {html.escape(m['title'])}")
+                att_icon = f" 📎{len(m['attachments'])}" if m.get("attachments") else ""
+                item_lines.append(f"{pin}<code>{html.escape(m['uid'])}</code>  {html.escape(m['title'])}{att_icon}")
                 if len(m["uid"].encode("utf-8")) <= 48 and len(kb_rows) < 8:
                     cur_row.append({"text": f"{m['uid'][:16]}", "callback_data": f"memo:{m['uid']}"})
                     if len(cur_row) == 3:
@@ -698,7 +804,7 @@ class TelegramEngine:
         memo = self.db.get_memo_by_uid(lookup_uid)
         if memo:
             self.db.add_log("query", f"Telegram 查询便签 UID: {memo['uid']}", "ok", tz=tz)
-            self.send_message(self.format_memo_message(memo), chat_id=chat_id)
+            self.send_memo_with_attachments(memo, chat_id=chat_id)
             return
 
         # Fuzzy suggestions if exact UID wasn't matched
@@ -748,7 +854,7 @@ class TelegramEngine:
             except Exception:
                 pass
             if memo:
-                self.send_message(self.format_memo_message(memo), chat_id=chat_id)
+                self.send_memo_with_attachments(memo, chat_id=chat_id)
             else:
                 self.send_message(f"❓ 便签 <code>{html.escape(uid)}</code> 已不存在。", chat_id=chat_id)
 

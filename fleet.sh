@@ -239,11 +239,11 @@ EOF
   py_bin="$(command -v python3)"
   write_sandbox_service \
     "memorobot" \
-    "TeleMemo Hub (Memos, Recurring Events, Savings & Web UI)" \
+    "TeleMemo Hub (Memos, Encrypted Transfer, Recurring Events, Savings & Web UI)" \
     "$FLEET_SRC_DIR" \
     "${py_bin} ${FLEET_SRC_DIR}/app.py" \
-    "72M" \
-    "96M"
+    "160M" \
+    "256M"
 
   local port_val
   port_val=$(grep -E '^PORT=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "8080")
@@ -483,10 +483,64 @@ cmd_status() {
   echo "======================================================================"
 }
 
+cmd_https() {
+  local domain="$1"
+  if [ -z "$domain" ]; then
+    echo "用法: bash fleet.sh https <你的域名>"
+    echo "示例: bash fleet.sh https memo.example.com"
+    echo "前提: 请先将域名的 A 记录解析到本机公网 IP，并放行 80/443 端口。"
+    exit 1
+  fi
+
+  local env_file="${FLEET_DATA_ROOT}/memorobot/.env"
+  local port_val="8080"
+  if [ -f "$env_file" ]; then
+    port_val=$(grep -E '^PORT=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "8080")
+  fi
+
+  if ! command -v caddy >/dev/null 2>&1; then
+    echo "⚙️ 正在安装 Caddy 自动 HTTPS 反向代理..."
+    apt-get update
+    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gpg
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+    apt-get update && apt-get install -y caddy
+  fi
+
+  mkdir -p /etc/caddy
+  cat >/etc/caddy/Caddyfile <<CADDY
+${domain} {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:${port_val} {
+        flush_interval -1
+    }
+}
+CADDY
+
+  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+    ufw allow 80/tcp >/dev/null 2>&1 || true
+    ufw allow 443/tcp >/dev/null 2>&1 || true
+  fi
+
+  systemctl enable caddy >/dev/null 2>&1 || true
+  systemctl restart caddy
+  echo "============================================================"
+  echo "🔒 自动 HTTPS 已配置完成 (Let's Encrypt TLS 1.3 + SSE 零缓冲)"
+  echo "🌐 安全访问地址: https://${domain}"
+  echo "💡 提示: 建议同步关闭裸 IP 的 ${port_val} 外网端口或将 HOST 改为 127.0.0.1"
+  echo "============================================================"
+}
+
 cmd_update() {
   echo "🔄 正在从 GitHub 拉取最新代码..."
   cd "$REPO_DIR" && git pull
   sync_repo_code
+  # 自动放宽 memorobot 内存上限至 256M 以支持最高 50MB 加密文件互传
+  local memo_unit="/etc/systemd/system/bot-memorobot.service"
+  if [ -f "$memo_unit" ] && grep -q '^MemoryMax=96M' "$memo_unit"; then
+    sed -i 's|^MemoryHigh=72M|MemoryHigh=160M|; s|^MemoryMax=96M|MemoryMax=256M|' "$memo_unit"
+    systemctl daemon-reload
+  fi
   for unit_path in /etc/systemd/system/bot-*.service; do
     [ -e "$unit_path" ] || continue
     local svc
@@ -527,6 +581,9 @@ case "$ACTION" in
   update)
     cmd_update
     ;;
+  https)
+    cmd_https "$2"
+    ;;
   logs)
     [ -z "$2" ] && { echo "用法: bash fleet.sh logs <memorobot|nodeseek|名称>"; exit 1; }
     journalctl -u "bot-${2#bot-}.service" -f -n 80
@@ -555,5 +612,6 @@ case "$ACTION" in
     echo "  bash fleet.sh status                    # 查看内存/硬盘余量与所有隔离机器人状态"
     echo "  bash fleet.sh logs <名称>               # 查看指定机器人实时运行日志"
     echo "  bash fleet.sh update                    # 从 GitHub 拉取更新并重启所有隔离机器人"
+    echo "  bash fleet.sh https <你的域名>          # 一键用 Caddy 为 TeleMemo 配置免费自动 HTTPS"
     ;;
 esac

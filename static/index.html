@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#2563eb" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <title>TeleMemo — 随身便签 · 周期事件 · 存款金库管家</title>
+  <title>TeleMemo — 极速互传 · 随身便签 · 周期事件 · 存款金库</title>
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="stylesheet" href="/static/style.css" />
@@ -35,7 +35,7 @@
         <img src="/static/icon.svg" alt="logo" class="brand-icon" />
         <div>
           <h1 class="brand-title">TeleMemo</h1>
-          <span class="brand-sub">随身便签 · 周期事件 · 存款金库</span>
+          <span class="brand-sub">极速互传 · 随身便签 · 周期事件 · 存款金库</span>
         </div>
       </div>
 
@@ -43,6 +43,9 @@
         <button id="bot-pill" class="bot-pill" type="button" title="点击查看机器人配置与状态">
           <span class="status-dot" id="bot-dot"></span>
           <span id="bot-status-text">检测机器人...</span>
+        </button>
+        <button id="btn-lock-session" class="icon-btn hidden" type="button" title="立即锁定并清除当前浏览器会话" aria-label="立即锁定">
+          🔒
         </button>
         <button id="theme-toggle" class="icon-btn" type="button" title="切换深色/浅色主题" aria-label="切换主题">
           🌙
@@ -57,6 +60,10 @@
       <button class="tab-btn active" data-tab="memos" type="button">
         <span>📝 随身便签</span>
         <span class="badge" id="badge-memos">0</span>
+      </button>
+      <button class="tab-btn" data-tab="transfer" type="button">
+        <span>⚡ 极速互传</span>
+        <span class="badge" id="badge-transfers">0</span>
       </button>
       <button class="tab-btn" data-tab="events" type="button">
         <span>🔔 事件提醒</span>
@@ -90,6 +97,114 @@
 
       <!-- 便签卡片网格 -->
       <div id="memo-list" class="memo-grid"></div>
+    </section>
+
+    <!-- ==================== TAB 1.5: 手机↔电脑 极速加密互传 ==================== -->
+    <section id="tab-transfer" class="tab-panel hidden">
+      <!-- 实时通道与安全状态栏 -->
+      <div class="transfer-status-bar">
+        <div class="tr-status-left">
+          <span class="sse-pill" id="tr-sse-pill" title="服务器推送实时通道状态">
+            <span class="status-dot" id="tr-sse-dot"></span>
+            <span id="tr-sse-text">实时通道连接中...</span>
+          </span>
+          <span class="sec-pill" id="tr-sec-badge">🛡️ 落盘静态加密保险库</span>
+        </div>
+        <div class="tr-status-right">
+          <button type="button" id="btn-e2ee-key" class="btn btn-outline btn-sm" title="设置端到端加密口令（口令仅存于本地浏览器，绝不上传服务器）">
+            🔑 端到端密钥：<span id="e2ee-key-state">未设置</span>
+          </button>
+          <button type="button" id="btn-tr-clear-all" class="btn btn-danger-ghost btn-sm" title="清空并从加密保险库永久销毁全部互传暂存">
+            🧹 清空暂存
+          </button>
+        </div>
+      </div>
+
+      <!-- 实时发送台 -->
+      <div class="card transfer-composer">
+        <form id="transfer-form">
+          <div class="form-group" style="margin-bottom: 10px;">
+            <textarea
+              id="tr-content"
+              rows="3"
+              placeholder="输入要发送到手机/电脑的文字、链接、验证码，或直接 Ctrl+V 粘贴截图 / 拖入图片文件... (Ctrl+Enter 立即发送)"
+            ></textarea>
+          </div>
+
+          <!-- 拖拽/选择文件与图片上传区 -->
+          <div id="tr-dropzone" class="upload-dropzone" tabindex="0">
+            <input type="file" id="tr-file-input" multiple class="hidden" />
+            <div class="dropzone-prompt">
+              <span>📎 点击选择 / 拖拽图片或任意文件到此（单文件上限 50MB，支持 Ctrl+V 直接粘贴截图）</span>
+            </div>
+            <div id="tr-pending-files" class="pending-files hidden"></div>
+          </div>
+
+          <!-- 安全与联动选项栏 -->
+          <div class="tr-options-bar">
+            <div class="tr-opt-group">
+              <label class="tr-ttl-wrap" title="过期后自动从数据库与加密磁盘彻底销毁">
+                <span>⏱ 自动销毁：</span>
+                <select id="tr-ttl">
+                  <option value="10">10 分钟</option>
+                  <option value="60">1 小时</option>
+                  <option value="1440" selected>24 小时</option>
+                  <option value="10080">7 天</option>
+                  <option value="0">永久保留</option>
+                </select>
+              </label>
+
+              <label class="tr-toggle-chip" title="对方查看或复制/下载后，立即从服务器与磁盘彻底销毁">
+                <input type="checkbox" id="tr-burn" />
+                <span>🔥 阅后即焚</span>
+              </label>
+
+              <label class="tr-toggle-chip e2ee-chip" title="内容与文件均在浏览器本地加密后再传输，服务器仅见乱码，即使走 HTTP 也绝对私密">
+                <input type="checkbox" id="tr-e2ee" />
+                <span>🔐 端到端加密 (E2EE)</span>
+              </label>
+
+              <label class="tr-toggle-chip memo-chip" id="tr-save-memo-label" title="发送同时保存一份到 TeleMemo 随身便签（支持 Telegram 输入 UID 随时取回文字与图片文件）">
+                <input type="checkbox" id="tr-save-memo" />
+                <span>📌 同时添加到 TeleMemo 随身便签</span>
+              </label>
+            </div>
+
+            <button type="submit" id="btn-tr-send" class="btn btn-primary">
+              ⚡ 实时发送
+            </button>
+          </div>
+
+          <!-- 勾选「同时存入随身便签」时展开的紧凑配置 -->
+          <div id="tr-memo-opts" class="tr-memo-opts hidden">
+            <div class="form-row three-col">
+              <div class="form-group" style="margin-bottom:0;">
+                <label for="tr-memo-uid">自定义 UID <span class="opt">(留空自动生成)</span></label>
+                <input type="text" id="tr-memo-uid" placeholder="如: pic1 / code" autocomplete="off" />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label for="tr-memo-title">便签标题 <span class="opt">(选填)</span></label>
+                <input type="text" id="tr-memo-title" placeholder="留空自动提取首行或文件名" autocomplete="off" />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label for="tr-memo-tags">分类标签 <span class="opt">(选填)</span></label>
+                <input type="text" id="tr-memo-tags" value="极速互传" autocomplete="off" />
+              </div>
+            </div>
+          </div>
+
+          <div id="tr-e2ee-note" class="help-text hidden" style="margin-top:8px;">
+            🔐 已开启端到端加密：明文不会接触服务器，因此不会自动明文存入便签库（接收端解密后仍可手动一键存入便签）。
+          </div>
+        </form>
+      </div>
+
+      <!-- 实时互传记录流 -->
+      <div class="section-head" style="margin-top: 18px;">
+        <h2>📡 实时互传记录（手机与电脑打开即同步）</h2>
+        <button type="button" id="btn-tr-refresh" class="btn btn-ghost btn-sm">🔄 立即同步</button>
+      </div>
+      <div id="transfer-list" class="transfer-list"></div>
     </section>
 
     <!-- ==================== TAB 2: 事件提醒 ==================== -->
@@ -389,8 +504,20 @@
         </div>
 
         <div class="form-group">
-          <label for="memo-content">便签内容 <span class="req">*</span> <span class="opt">(Ctrl + Enter 快捷保存)</span></label>
-          <textarea id="memo-content" rows="6" placeholder="写下容易忘的账号、地址、命令、备忘信息..." required></textarea>
+          <label for="memo-content">便签内容 <span class="opt">(有图片/文件附件时可留空 · Ctrl+Enter 快捷保存 · 支持 Ctrl+V 粘贴截图)</span></label>
+          <textarea id="memo-content" rows="5" placeholder="写下容易忘的账号、地址、命令、备忘信息，或直接粘贴截图..."></textarea>
+        </div>
+
+        <div class="form-group">
+          <label>图片与文件附件 <span class="opt">(服务端落盘加密存储 · Telegram 发送 UID 同步下发)</span></label>
+          <div id="memo-att-existing" class="memo-edit-atts hidden"></div>
+          <div id="memo-att-dropzone" class="upload-dropzone compact" tabindex="0">
+            <input type="file" id="memo-att-input" multiple class="hidden" />
+            <div class="dropzone-prompt">
+              <span>🖼️ 点击选择 / 拖拽图片或文件到此（单文件上限 50MB，可多选）</span>
+            </div>
+            <div id="memo-att-pending" class="pending-files hidden"></div>
+          </div>
         </div>
 
         <div class="modal-footer">
@@ -893,9 +1020,91 @@
     </div>
   </div>
 
+  <!-- ==================== 端到端加密口令设置弹窗 ==================== -->
+  <div id="e2ee-modal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 460px;">
+      <div class="modal-header">
+        <h2>🔐 端到端加密 (E2EE) 本地口令</h2>
+        <button type="button" class="icon-btn" data-close-modal="e2ee-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="e2ee-key-form">
+        <p class="muted desc-text">
+          使用 PBKDF2-HMAC-SHA256 + SHA-256-CTR + HMAC-SHA256 在你的浏览器本地完成加密与完整性校验。<strong>口令绝不会发送到服务器</strong>，在手机和电脑两端输入相同口令即可自动互通加解密。
+        </p>
+        <div class="form-group">
+          <label for="e2ee-pass-input">私密通信口令</label>
+          <input type="password" id="e2ee-pass-input" placeholder="输入自定义高强度口令..." autocomplete="off" />
+        </div>
+        <label class="checkbox-label" style="margin-bottom: 14px;">
+          <input type="checkbox" id="e2ee-remember-local" />
+          <span>在本设备记住此口令（不勾选则仅当前标签页有效，关闭即清除，最私密）</span>
+        </label>
+        <div class="modal-footer">
+          <button type="button" id="btn-e2ee-clear" class="btn btn-danger-ghost btn-sm">🗑️ 清除本地口令</button>
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" data-close-modal="e2ee-modal">取消</button>
+            <button type="submit" class="btn btn-primary">🔐 保存并启用</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 传输记录转存随身便签弹窗 ==================== -->
+  <div id="promote-memo-modal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 460px;">
+      <div class="modal-header">
+        <h2>📌 存入 TeleMemo 随身便签</h2>
+        <button type="button" class="icon-btn" data-close-modal="promote-memo-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="promote-memo-form">
+        <input type="hidden" id="promote-tr-id" value="" />
+        <p class="muted desc-text">
+          文字与所有图片/文件附件都会独立加密复制到便签库，原互传记录过期或清空后，便签内容与附件仍会完好保留。
+        </p>
+        <div class="form-group">
+          <label for="promote-uid">便签唯一 UID <span class="opt">(留空自动生成简短 UID)</span></label>
+          <input type="text" id="promote-uid" placeholder="如: pic01 / invoice" autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label for="promote-title">便签标题 <span class="opt">(选填)</span></label>
+          <input type="text" id="promote-title" placeholder="留空自动提取首行或附件名" autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label for="promote-tags">分类标签 <span class="opt">(选填)</span></label>
+          <input type="text" id="promote-tags" value="极速互传" autocomplete="off" />
+        </div>
+        <div class="modal-footer" style="justify-content: flex-end;">
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" data-close-modal="promote-memo-modal">取消</button>
+            <button type="submit" class="btn btn-primary">📌 确认存入便签</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 图片高清预览灯箱 ==================== -->
+  <div id="lightbox-modal" class="modal-backdrop hidden lightbox-backdrop">
+    <div class="lightbox-card">
+      <div class="lightbox-bar">
+        <span id="lightbox-title" class="lightbox-name">图片预览</span>
+        <div class="btn-group">
+          <button type="button" id="lightbox-copy-btn" class="btn btn-outline btn-sm">📋 复制图片</button>
+          <button type="button" id="lightbox-dl-btn" class="btn btn-primary btn-sm">⬇️ 下载原图</button>
+          <button type="button" class="icon-btn" data-close-modal="lightbox-modal" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightbox-img" alt="preview" />
+      </div>
+    </div>
+  </div>
+
   <!-- 全局轻提示 Toast -->
   <div id="toast-container" class="toast-container"></div>
 
+  <script src="/static/e2ee.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

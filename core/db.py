@@ -1,6 +1,7 @@
 import calendar
 import datetime
 import json
+import secrets
 import sqlite3
 import threading
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from core.config import DATA_DIR, DB_PATH
+from core.vault import vault
 
 DEFAULT_FX_RATES_TO_CNY = {
     "CNY": 1.0,
@@ -354,6 +356,37 @@ class Database:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS transfers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content TEXT NOT NULL DEFAULT '',
+                    sender_device TEXT NOT NULL DEFAULT '',
+                    is_e2ee INTEGER NOT NULL DEFAULT 0,
+                    e2ee_meta TEXT NOT NULL DEFAULT '',
+                    burn_after_read INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER,
+                    saved_memo_id INTEGER,
+                    saved_memo_uid TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_transfers_exp ON transfers(expires_at);
+
+                CREATE TABLE IF NOT EXISTS attachments (
+                    id TEXT PRIMARY KEY,
+                    owner_type TEXT NOT NULL,
+                    owner_id INTEGER NOT NULL,
+                    orig_name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    is_image INTEGER NOT NULL DEFAULT 0,
+                    is_e2ee INTEGER NOT NULL DEFAULT 0,
+                    e2ee_meta TEXT NOT NULL DEFAULT '',
+                    storage_name TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_attachments_owner ON attachments(owner_type, owner_id);
                 """
             )
             # Non-destructive migration for events.category on existing databases
@@ -372,6 +405,125 @@ class Database:
     @staticmethod
     def _now_iso(tz: datetime.timezone) -> str:
         return datetime.datetime.now(tz=tz).strftime("%Y-%m-%d %H:%M:%S")
+
+    # ---------------- ATTACHMENTS (ENCRYPTED VAULT) ----------------
+
+    SAFE_IMAGE_MIMES = {
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/avif",
+    }
+
+    @staticmethod
+    def _public_attachment(row_dict: dict) -> dict:
+        return {
+            "id": row_dict["id"],
+            "owner_type": row_dict["owner_type"],
+            "owner_id": row_dict["owner_id"],
+            "orig_name": row_dict["orig_name"],
+            "mime_type": row_dict["mime_type"],
+            "size_bytes": row_dict["size_bytes"],
+            "is_image": bool(row_dict["is_image"]),
+            "is_e2ee": bool(row_dict["is_e2ee"]),
+            "e2ee_meta": row_dict.get("e2ee_meta") or "",
+            "created_at": row_dict["created_at"],
+        }
+
+    def _fetch_attachments_map(self, conn: sqlite3.Connection, owner_type: str, owner_ids: list[int]) -> dict[int, list[dict]]:
+        if not owner_ids:
+            return {}
+        placeholders = ",".join("?" for _ in owner_ids)
+        rows = conn.execute(
+            f"SELECT * FROM attachments WHERE owner_type = ? AND owner_id IN ({placeholders}) ORDER BY created_at ASC",
+            (owner_type, *owner_ids),
+        ).fetchall()
+        res: dict[int, list[dict]] = {}
+        for r in rows:
+            d = dict(r)
+            res.setdefault(d["owner_id"], []).append(self._public_attachment(d))
+        return res
+
+    def add_attachment(
+        self,
+        owner_type: str,
+        owner_id: int,
+        orig_name: str,
+        mime_type: str,
+        raw_bytes: bytes,
+        tz: datetime.timezone,
+        is_e2ee: bool = False,
+        e2ee_meta: str = "",
+        is_image_override: Optional[bool] = None,
+    ) -> dict:
+        if owner_type not in ("memo", "transfer"):
+            raise ValueError("无效的附件归属类型")
+        clean_name = Path(str(orig_name or "file.bin").replace("\\", "/")).name.strip() or "file.bin"
+        clean_name = "".join(ch for ch in clean_name if ord(ch) >= 32)[:180]
+        clean_mime = str(mime_type or "application/octet-stream").strip().lower().split(";")[0]
+        is_img = (
+            bool(is_image_override)
+            if is_image_override is not None
+            else (clean_mime in self.SAFE_IMAGE_MIMES)
+        )
+
+        storage_name = vault.save_blob(raw_bytes)
+        att_id = secrets.token_hex(12)
+        now_str = self._now_iso(tz)
+
+        try:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO attachments (
+                        id, owner_type, owner_id, orig_name, mime_type,
+                        size_bytes, is_image, is_e2ee, e2ee_meta, storage_name, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        att_id,
+                        owner_type,
+                        int(owner_id),
+                        clean_name,
+                        clean_mime,
+                        len(raw_bytes),
+                        1 if is_img else 0,
+                        1 if is_e2ee else 0,
+                        str(e2ee_meta or ""),
+                        storage_name,
+                        now_str,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
+                return self._public_attachment(dict(row))
+        except Exception:
+            vault.delete_blob(storage_name)
+            raise
+
+    def get_attachment_raw(self, att_id: str) -> Optional[dict]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM attachments WHERE id = ?", (str(att_id).strip(),)).fetchone()
+            return dict(row) if row else None
+
+    def list_attachments_raw(self, owner_type: str, owner_id: int) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM attachments WHERE owner_type = ? AND owner_id = ? ORDER BY created_at ASC",
+                (owner_type, int(owner_id)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_attachment(self, att_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT storage_name FROM attachments WHERE id = ?", (str(att_id).strip(),)).fetchone()
+            if not row:
+                return False
+            conn.execute("DELETE FROM attachments WHERE id = ?", (str(att_id).strip(),))
+            vault.delete_blob(row["storage_name"])
+            return True
 
     # ---------------- MEMOS ----------------
 
@@ -392,12 +544,20 @@ class Database:
                 rows = conn.execute(
                     "SELECT * FROM memos ORDER BY pinned DESC, updated_at DESC, id DESC"
                 ).fetchall()
-            return [dict(r) for r in rows]
+            items = [dict(r) for r in rows]
+            att_map = self._fetch_attachments_map(conn, "memo", [m["id"] for m in items])
+            for m in items:
+                m["attachments"] = att_map.get(m["id"], [])
+            return items
 
     def get_memo_by_id(self, memo_id: int) -> Optional[dict]:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM memos WHERE id = ?", (memo_id,)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            d = dict(row)
+            d["attachments"] = self._fetch_attachments_map(conn, "memo", [d["id"]]).get(d["id"], [])
+            return d
 
     def get_memo_by_uid(self, uid: str) -> Optional[dict]:
         clean_uid = (uid or "").strip()
@@ -405,7 +565,11 @@ class Database:
             return None
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM memos WHERE uid = ? COLLATE NOCASE", (clean_uid,)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            d = dict(row)
+            d["attachments"] = self._fetch_attachments_map(conn, "memo", [d["id"]]).get(d["id"], [])
+            return d
 
     def search_memos_fuzzy(self, keyword: str, limit: int = 6) -> list[dict]:
         kw = (keyword or "").strip()
@@ -424,7 +588,16 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def create_memo(self, data: dict, tz: datetime.timezone) -> dict:
+    def generate_unique_uid(self, prefix: str = "t") -> str:
+        chars = "abcdefghjkmnpqrstuvwxyz23456789"
+        with self._lock, self._connect() as conn:
+            for _ in range(40):
+                cand = prefix + "".join(secrets.choice(chars) for _ in range(4))
+                if not conn.execute("SELECT 1 FROM memos WHERE uid = ? COLLATE NOCASE", (cand,)).fetchone():
+                    return cand
+        return prefix + secrets.token_hex(3)
+
+    def create_memo(self, data: dict, tz: datetime.timezone, allow_empty_content: bool = False) -> dict:
         uid = str(data.get("uid") or "").strip()
         if not uid:
             raise ValueError("便签唯一 UID 不能为空")
@@ -432,13 +605,16 @@ class Database:
             raise ValueError("UID 中请勿包含空格（可使用字母、数字、中文、横线或下划线）")
 
         content = str(data.get("content") or "").strip()
-        if not content:
-            raise ValueError("便签内容不能为空")
+        if not content and not allow_empty_content and not data.get("has_attachments"):
+            raise ValueError("便签内容和附件不能同时为空")
 
         title = str(data.get("title") or "").strip()
         if not title:
-            first_line = content.splitlines()[0].strip()
-            title = first_line[:32] + ("…" if len(first_line) > 32 else "")
+            if content:
+                first_line = content.splitlines()[0].strip()
+                title = first_line[:32] + ("…" if len(first_line) > 32 else "")
+            else:
+                title = f"附件便签 ({uid})"
 
         tags = str(data.get("tags") or "").strip()
         pinned = 1 if data.get("pinned") else 0
@@ -457,7 +633,9 @@ class Database:
             )
             memo_id = cur.lastrowid
             row = conn.execute("SELECT * FROM memos WHERE id = ?", (memo_id,)).fetchone()
-            return dict(row)
+            d = dict(row)
+            d["attachments"] = []
+            return d
 
     def update_memo(self, memo_id: int, data: dict, tz: datetime.timezone) -> dict:
         with self._lock, self._connect() as conn:
@@ -478,13 +656,20 @@ class Database:
                 raise ValueError(f"UID '{uid}' 已被其他便签占用")
 
             content = str(data.get("content", old["content"])).strip()
-            if not content:
-                raise ValueError("便签内容不能为空")
+            existing_att_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM attachments WHERE owner_type = 'memo' AND owner_id = ?",
+                (memo_id,),
+            ).fetchone()["c"]
+            if not content and existing_att_cnt == 0 and not data.get("has_attachments"):
+                raise ValueError("便签内容和附件不能同时为空")
 
             title = str(data.get("title", old["title"])).strip()
             if not title:
-                first_line = content.splitlines()[0].strip()
-                title = first_line[:32] + ("…" if len(first_line) > 32 else "")
+                if content:
+                    first_line = content.splitlines()[0].strip()
+                    title = first_line[:32] + ("…" if len(first_line) > 32 else "")
+                else:
+                    title = f"附件便签 ({uid})"
 
             tags = str(data.get("tags", old["tags"])).strip()
             pinned = 1 if data.get("pinned", old["pinned"]) else 0
@@ -499,7 +684,9 @@ class Database:
                 (uid, title, content, tags, pinned, now_str, memo_id),
             )
             row = conn.execute("SELECT * FROM memos WHERE id = ?", (memo_id,)).fetchone()
-            return dict(row)
+            d = dict(row)
+            d["attachments"] = self._fetch_attachments_map(conn, "memo", [memo_id]).get(memo_id, [])
+            return d
 
     def upsert_memo_by_uid(self, uid: str, content: str, tz: datetime.timezone, title: str = "") -> tuple[dict, bool]:
         """Used by Telegram /add command to quickly add or update a memo."""
@@ -516,8 +703,191 @@ class Database:
 
     def delete_memo(self, memo_id: int) -> bool:
         with self._lock, self._connect() as conn:
+            atts = conn.execute(
+                "SELECT storage_name FROM attachments WHERE owner_type = 'memo' AND owner_id = ?",
+                (memo_id,),
+            ).fetchall()
+            conn.execute("DELETE FROM attachments WHERE owner_type = 'memo' AND owner_id = ?", (memo_id,))
             cur = conn.execute("DELETE FROM memos WHERE id = ?", (memo_id,))
+            for a in atts:
+                vault.delete_blob(a["storage_name"])
             return cur.rowcount > 0
+
+    # ---------------- REAL-TIME TRANSFERS (PHONE <-> PC) ----------------
+
+    def purge_expired_transfers(self) -> list[int]:
+        now_ts = int(time.time())
+        removed_ids = []
+        with self._lock, self._connect() as conn:
+            expired = conn.execute(
+                "SELECT id FROM transfers WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (now_ts,),
+            ).fetchall()
+            if not expired:
+                return []
+            removed_ids = [int(r["id"]) for r in expired]
+            placeholders = ",".join("?" for _ in removed_ids)
+            atts = conn.execute(
+                f"SELECT storage_name FROM attachments WHERE owner_type = 'transfer' AND owner_id IN ({placeholders})",
+                tuple(removed_ids),
+            ).fetchall()
+            conn.execute(
+                f"DELETE FROM attachments WHERE owner_type = 'transfer' AND owner_id IN ({placeholders})",
+                tuple(removed_ids),
+            )
+            conn.execute(f"DELETE FROM transfers WHERE id IN ({placeholders})", tuple(removed_ids))
+            for a in atts:
+                vault.delete_blob(a["storage_name"])
+        return removed_ids
+
+    def list_transfers(self, limit: int = 80) -> list[dict]:
+        self.purge_expired_transfers()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM transfers ORDER BY id DESC LIMIT ?", (max(1, min(200, int(limit))),)
+            ).fetchall()
+            items = [dict(r) for r in rows]
+            att_map = self._fetch_attachments_map(conn, "transfer", [t["id"] for t in items])
+            now_ts = int(time.time())
+            for t in items:
+                t["attachments"] = att_map.get(t["id"], [])
+                t["is_e2ee"] = bool(t["is_e2ee"])
+                t["burn_after_read"] = bool(t["burn_after_read"])
+                t["ttl_left_sec"] = max(0, int(t["expires_at"]) - now_ts) if t["expires_at"] else None
+            return items
+
+    def get_transfer(self, transfer_id: int) -> Optional[dict]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM transfers WHERE id = ?", (int(transfer_id),)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["attachments"] = self._fetch_attachments_map(conn, "transfer", [d["id"]]).get(d["id"], [])
+            d["is_e2ee"] = bool(d["is_e2ee"])
+            d["burn_after_read"] = bool(d["burn_after_read"])
+            now_ts = int(time.time())
+            d["ttl_left_sec"] = max(0, int(d["expires_at"]) - now_ts) if d["expires_at"] else None
+            return d
+
+    def create_transfer(self, data: dict, tz: datetime.timezone) -> dict:
+        content = str(data.get("content") or "").strip()
+        has_att = bool(data.get("has_attachments"))
+        if not content and not has_att:
+            raise ValueError("请输入传输内容或上传图片/文件")
+
+        sender_device = str(data.get("sender_device") or "🌐 网页端").strip()[:32]
+        is_e2ee = 1 if data.get("is_e2ee") else 0
+        e2ee_meta = str(data.get("e2ee_meta") or "").strip()
+        burn = 1 if data.get("burn_after_read") else 0
+
+        try:
+            ttl_min = int(data.get("ttl_minutes") if data.get("ttl_minutes") is not None else 1440)
+        except ValueError:
+            ttl_min = 1440
+        expires_at = (int(time.time()) + ttl_min * 60) if ttl_min > 0 else None
+
+        now_str = self._now_iso(tz)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO transfers (
+                    content, sender_device, is_e2ee, e2ee_meta,
+                    burn_after_read, expires_at, saved_memo_id, saved_memo_uid, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, '', ?)
+                """,
+                (content, sender_device, is_e2ee, e2ee_meta, burn, expires_at, now_str),
+            )
+            tid = cur.lastrowid
+        return self.get_transfer(tid)
+
+    def promote_transfer_to_memo(self, transfer_id: int, opts: dict, tz: datetime.timezone) -> dict:
+        tr = self.get_transfer(transfer_id)
+        if not tr:
+            raise ValueError("传输记录不存在或已过期销毁")
+        if tr["is_e2ee"]:
+            raise ValueError("端到端密文传输项无法直接存入明文便签（请先关闭 E2EE 或在客户端解密后保存）")
+
+        raw_atts = self.list_attachments_raw("transfer", transfer_id)
+        uid = str(opts.get("uid") or "").strip() or self.generate_unique_uid("t")
+        title = str(opts.get("title") or "").strip()
+        if not title and not tr["content"] and raw_atts:
+            title = raw_atts[0]["orig_name"][:32]
+
+        memo = self.create_memo(
+            {
+                "uid": uid,
+                "title": title,
+                "content": tr["content"],
+                "tags": str(opts.get("tags") or "极速互传").strip(),
+                "pinned": bool(opts.get("pinned", False)),
+                "has_attachments": bool(raw_atts),
+            },
+            tz=tz,
+            allow_empty_content=bool(raw_atts),
+        )
+
+        # Clone encrypted vault blobs independently so memo survives transfer expiry/deletion
+        copied_blobs = []
+        try:
+            for att in raw_atts:
+                new_storage = vault.copy_blob(att["storage_name"])
+                copied_blobs.append(new_storage)
+                att_id = secrets.token_hex(12)
+                now_str = self._now_iso(tz)
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO attachments (
+                            id, owner_type, owner_id, orig_name, mime_type,
+                            size_bytes, is_image, is_e2ee, e2ee_meta, storage_name, created_at
+                        ) VALUES (?, 'memo', ?, ?, ?, ?, ?, 0, '', ?, ?)
+                        """,
+                        (
+                            att_id,
+                            memo["id"],
+                            att["orig_name"],
+                            att["mime_type"],
+                            att["size_bytes"],
+                            att["is_image"],
+                            new_storage,
+                            now_str,
+                        ),
+                    )
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE transfers SET saved_memo_id = ?, saved_memo_uid = ? WHERE id = ?",
+                    (memo["id"], memo["uid"], int(transfer_id)),
+                )
+        except Exception:
+            for b in copied_blobs:
+                vault.delete_blob(b)
+            self.delete_memo(memo["id"])
+            raise
+
+        return self.get_memo_by_id(memo["id"])
+
+    def delete_transfer(self, transfer_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            atts = conn.execute(
+                "SELECT storage_name FROM attachments WHERE owner_type = 'transfer' AND owner_id = ?",
+                (int(transfer_id),),
+            ).fetchall()
+            conn.execute("DELETE FROM attachments WHERE owner_type = 'transfer' AND owner_id = ?", (int(transfer_id),))
+            cur = conn.execute("DELETE FROM transfers WHERE id = ?", (int(transfer_id),))
+            for a in atts:
+                vault.delete_blob(a["storage_name"])
+            return cur.rowcount > 0
+
+    def clear_all_transfers(self) -> int:
+        with self._lock, self._connect() as conn:
+            atts = conn.execute(
+                "SELECT storage_name FROM attachments WHERE owner_type = 'transfer'"
+            ).fetchall()
+            conn.execute("DELETE FROM attachments WHERE owner_type = 'transfer'")
+            cur = conn.execute("DELETE FROM transfers")
+            for a in atts:
+                vault.delete_blob(a["storage_name"])
+            return cur.rowcount
 
     # ---------------- EVENTS ----------------
 

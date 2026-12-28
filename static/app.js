@@ -3,11 +3,29 @@
 
   const state = {
     token: localStorage.getItem("telememo_token") || "",
+    authRequired: false,
+    isHttps: window.location.protocol === "https:",
     theme: localStorage.getItem("telememo_theme") || "light",
     hideAmounts: localStorage.getItem("telememo_hide_amounts") === "1",
     activeTab: "memos",
     memos: [],
     events: [],
+    transfers: [],
+    trPendingFiles: [],
+    memoPendingFiles: [],
+    memoExistingAtts: [],
+    e2eePass:
+      sessionStorage.getItem("telememo_e2ee_pass") ||
+      localStorage.getItem("telememo_e2ee_pass") ||
+      "",
+    e2eeUnlockedText: {},
+    e2eeCardPass: {},
+    burnedLocal: [],
+    blobCache: new Map(),
+    sseAbortCtrl: null,
+    sseRetryTimer: null,
+    sseRetryDelay: 2000,
+    lightboxItem: null,
     eventFilter: "all",
     eventCat: "all",
     eventView: localStorage.getItem("telememo_event_view") || "grouped",
@@ -16,6 +34,17 @@
     savingsRecords: [],
     clearPasswordFlag: false,
   };
+
+  const SAFE_IMAGE_MIMES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/avif",
+  ]);
+  const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
   const CURRENCY_SYMBOLS = {
     CNY: "¥",
@@ -104,10 +133,312 @@
     state.activeTab = tabName;
     $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
     $$(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${tabName}`));
-    if (tabName === "savings") {
+    if (tabName === "transfer") {
+      loadTransfers();
+    } else if (tabName === "savings") {
       loadSavings();
     } else if (tabName === "settings") {
       loadSettings();
+    }
+  }
+
+  function formatBytes(n) {
+    const num = Number(n || 0);
+    if (num < 1024) return `${num} B`;
+    if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+    return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatTtlLeft(sec) {
+    if (sec === null || sec === undefined) return "永久保留";
+    if (sec <= 60) return "即将过期";
+    if (sec < 3600) return `${Math.ceil(sec / 60)} 分钟后销毁`;
+    if (sec < 86400) return `${Math.ceil(sec / 3600)} 小时后销毁`;
+    return `${Math.ceil(sec / 86400)} 天后销毁`;
+  }
+
+  function detectDeviceLabel() {
+    const ua = navigator.userAgent || "";
+    if (/iPhone|iPod/i.test(ua)) return "📱 iPhone";
+    if (/iPad/i.test(ua)) return "📱 iPad";
+    if (/Android/i.test(ua)) return "📱 Android";
+    if (/Windows/i.test(ua)) return "💻 Windows";
+    if (/Macintosh|Mac OS/i.test(ua)) return "💻 macOS";
+    if (/Linux/i.test(ua)) return "💻 Linux";
+    return "🌐 网页端";
+  }
+
+  function makePastedFilename(mime) {
+    const extMap = {
+      "image/png": "png",
+      "image/jpeg": "jpg",
+      "image/webp": "webp",
+      "image/gif": "gif",
+    };
+    const ext = extMap[(mime || "").toLowerCase()] || "png";
+    const d = new Date();
+    const pad = (x) => String(x).padStart(2, "0");
+    return `paste-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(
+      d.getMinutes()
+    )}${pad(d.getSeconds())}.${ext}`;
+  }
+
+  function revokeAllBlobUrls() {
+    for (const entry of state.blobCache.values()) {
+      try {
+        URL.revokeObjectURL(entry.url);
+      } catch {}
+    }
+    state.blobCache.clear();
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "file.bin";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  async function copyImageBlob(blob) {
+    if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+      showToast("当前浏览器或 HTTP 环境限制直接复制图片，请点击「⬇️ 下载原图」保存", "info");
+      return;
+    }
+    try {
+      let pngBlob = blob;
+      if (blob.type !== "image/png") {
+        const imgUrl = URL.createObjectURL(blob);
+        try {
+          const img = await new Promise((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = reject;
+            el.src = imgUrl;
+          });
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          canvas.getContext("2d").drawImage(img, 0, 0);
+          pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        } finally {
+          URL.revokeObjectURL(imgUrl);
+        }
+      }
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+      showToast("已复制图片到剪贴板！", "success");
+    } catch {
+      showToast("当前环境限制复制图片，请点击「⬇️ 下载原图」保存", "info");
+    }
+  }
+
+  async function uploadAttachment(ownerType, ownerId, file, e2eePass = "") {
+    if (file.size > MAX_FILE_BYTES) {
+      throw new Error(`文件「${file.name}」超过 50MB 上限`);
+    }
+    const rawBuf = new Uint8Array(await file.arrayBuffer());
+    let bodyBytes = rawBuf;
+    let isE2ee = false;
+    let e2eeMeta = "";
+
+    if (e2eePass) {
+      if (!window.TeleE2EE) throw new Error("加密模块未加载，请刷新页面重试");
+      const enc = window.TeleE2EE.encryptBytes(rawBuf, e2eePass);
+      bodyBytes = enc.cipherBytes;
+      e2eeMeta = enc.meta;
+      isE2ee = true;
+    }
+
+    const mime = (file.type || "application/octet-stream").toLowerCase();
+    const isImg = SAFE_IMAGE_MIMES.has(mime);
+    const headers = {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent(file.name || "file.bin"),
+      "X-File-Mime": mime,
+      "X-Is-E2EE": isE2ee ? "1" : "0",
+      "X-E2EE-Meta": encodeURIComponent(e2eeMeta),
+      "X-Is-Image": isImg ? "1" : "0",
+    };
+    if (state.token) {
+      headers["Authorization"] = `Bearer ${state.token}`;
+    }
+
+    const resp = await fetch(
+      `/api/attachments?owner_type=${encodeURIComponent(ownerType)}&owner_id=${encodeURIComponent(ownerId)}`,
+      { method: "POST", headers, body: bodyBytes }
+    );
+    const data = await resp.json().catch(() => ({ ok: false, error: "附件上传响应异常" }));
+    if (resp.status === 401) {
+      $("#login-overlay").classList.remove("hidden");
+      throw new Error(data.error || "请先输入密码解锁");
+    }
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.error || `上传失败 (${resp.status})`);
+    }
+    return data.attachment;
+  }
+
+  async function fetchAttachmentBlob(att, passphrase = "") {
+    const cacheKey = att.is_e2ee ? `${att.id}:${passphrase}` : att.id;
+    if (state.blobCache.has(cacheKey)) {
+      return state.blobCache.get(cacheKey);
+    }
+
+    const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+    const resp = await fetch(`/api/attachments/${encodeURIComponent(att.id)}`, { headers });
+    if (resp.status === 401) {
+      $("#login-overlay").classList.remove("hidden");
+      throw new Error("登录状态已失效，请重新解锁");
+    }
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData.error || `附件加载失败 (${resp.status})`);
+    }
+
+    let bytes = new Uint8Array(await resp.arrayBuffer());
+    if (att.is_e2ee) {
+      if (!passphrase) throw new Error("需要端到端解密口令");
+      bytes = window.TeleE2EE.decryptBytes(bytes, att.e2ee_meta, passphrase);
+    }
+    const safeMime =
+      att.is_image && SAFE_IMAGE_MIMES.has(String(att.mime_type || "").toLowerCase())
+        ? att.mime_type
+        : "application/octet-stream";
+    const blob = new Blob([bytes], { type: safeMime });
+    const url = URL.createObjectURL(blob);
+    const entry = { url, blob, origName: att.orig_name, mimeType: safeMime };
+    state.blobCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  function findAttachmentMetaById(attId) {
+    for (const m of state.memos) {
+      const hit = (m.attachments || []).find((a) => a.id === attId);
+      if (hit) return { att: hit, pass: "" };
+    }
+    for (const t of state.transfers) {
+      const hit = (t.attachments || []).find((a) => a.id === attId);
+      if (hit) {
+        const pass = state.e2eeCardPass[t.id] || state.e2eePass || "";
+        return { att: hit, pass };
+      }
+    }
+    for (const b of state.burnedLocal) {
+      const hit = (b.transfer.attachments || []).find((a) => a.id === attId);
+      if (hit) return { att: hit, pass: b.pass || "", localBlob: b.blobs?.[attId] };
+    }
+    return null;
+  }
+
+  async function hydrateAttachmentImages(rootEl) {
+    if (!rootEl) return;
+    const imgs = rootEl.querySelectorAll("img[data-att-id]");
+    for (const img of imgs) {
+      if (img.dataset.loaded === "1") continue;
+      const attId = img.dataset.attId;
+      const found = findAttachmentMetaById(attId);
+      if (!found) continue;
+      try {
+        const entry = found.localBlob || (await fetchAttachmentBlob(found.att, found.pass));
+        img.src = entry.url;
+        img.dataset.loaded = "1";
+        img.classList.remove("hidden");
+        const ph = img.parentElement?.querySelector(".att-img-placeholder");
+        if (ph) ph.remove();
+      } catch {
+        const ph = img.parentElement?.querySelector(".att-img-placeholder");
+        if (ph) ph.textContent = found.att.is_e2ee ? "🔐 待解密" : "⚠️ 加载失败";
+      }
+    }
+  }
+
+  function renderAttachmentsHtml(attachments, canPreviewImages = true) {
+    if (!attachments || !attachments.length) return "";
+    const imgs = attachments.filter((a) => a.is_image);
+    const files = attachments.filter((a) => !a.is_image);
+    let html = "";
+
+    if (imgs.length && canPreviewImages) {
+      html += `<div class="att-gallery">${imgs
+        .map(
+          (a) => `
+          <div class="att-img-tile" data-preview-att="${escapeHtml(a.id)}" title="点击放大查看：${escapeHtml(
+            a.orig_name
+          )} (${formatBytes(a.size_bytes)})">
+            <img data-att-id="${escapeHtml(a.id)}" alt="${escapeHtml(a.orig_name)}" class="hidden" />
+            <span class="att-img-placeholder">🖼️ 加载中...</span>
+          </div>`
+        )
+        .join("")}</div>`;
+    } else if (imgs.length && !canPreviewImages) {
+      files.unshift(...imgs);
+    }
+
+    if (files.length) {
+      html += `<div class="att-file-list">${files
+        .map(
+          (a) => `
+          <button type="button" class="att-file-pill" data-dl-att="${escapeHtml(a.id)}" title="点击下载：${escapeHtml(
+            a.orig_name
+          )}">
+            <span>${a.is_image ? "🖼️" : "📄"}</span>
+            <span class="att-file-name">${escapeHtml(a.orig_name)}</span>
+            <span class="att-file-size">${formatBytes(a.size_bytes)}</span>
+            <span>⬇️</span>
+          </button>`
+        )
+        .join("")}</div>`;
+    }
+    return html;
+  }
+
+  function openLightbox(entry) {
+    state.lightboxItem = entry;
+    $("#lightbox-title").textContent = entry.origName || "图片预览";
+    $("#lightbox-img").src = entry.url;
+    $("#lightbox-modal").classList.remove("hidden");
+  }
+
+  function renderPendingFiles(filesArr, containerSel, targetKey) {
+    const box = $(containerSel);
+    if (!box) return;
+    if (!filesArr.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = filesArr
+      .map((f, idx) => {
+        const isImg = SAFE_IMAGE_MIMES.has((f.type || "").toLowerCase());
+        return `
+          <div class="pending-chip">
+            <span>${isImg ? "🖼️" : "📄"}</span>
+            <span class="pending-chip-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+            <span class="pending-chip-size">${formatBytes(f.size)}</span>
+            <button type="button" class="pending-chip-rm" data-rm-pending="${targetKey}" data-rm-idx="${idx}" title="移除">✕</button>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function appendFilesToQueue(fileList, targetKey) {
+    const arr = targetKey === "tr" ? state.trPendingFiles : state.memoPendingFiles;
+    const containerSel = targetKey === "tr" ? "#tr-pending-files" : "#memo-att-pending";
+    let added = 0;
+    for (const f of Array.from(fileList || [])) {
+      if (f.size > MAX_FILE_BYTES) {
+        showToast(`「${f.name}」超过 50MB 上限，已跳过`, "error");
+        continue;
+      }
+      arr.push(f);
+      added++;
+    }
+    if (added > 0) {
+      renderPendingFiles(arr, containerSel, targetKey);
     }
   }
 
@@ -167,8 +498,15 @@
       const res = await api(`/api/overview?refresh_bot=${refreshBot ? "1" : "0"}`);
       $("#badge-memos").textContent = res.stats.memos_total;
       $("#badge-events").textContent = res.stats.events_active;
+      if ($("#badge-transfers")) {
+        $("#badge-transfers").textContent = res.stats.transfers_total ?? state.transfers.length;
+      }
       if ($("#badge-savings")) {
         $("#badge-savings").textContent = res.stats.savings_accounts ?? 0;
+      }
+      if (typeof res.is_https === "boolean") {
+        state.isHttps = res.is_https || window.location.protocol === "https:";
+        updateTransferSecurityBanner();
       }
       renderBotStatus(res.bot_status);
       renderLogs(res.logs || []);
@@ -208,18 +546,23 @@
           .split(/[,，\s]+/)
           .map((t) => t.trim())
           .filter(Boolean);
+        const atts = m.attachments || [];
 
         return `
           <article class="memo-card ${m.pinned ? "pinned" : ""}">
             <div>
               <div class="memo-card-top">
-                <button type="button" class="uid-badge" data-copy-uid="${escapeHtml(m.uid)}" title="点击复制 UID（发送给 Telegram 机器人即可取回此便签）">
+                <button type="button" class="uid-badge" data-copy-uid="${escapeHtml(m.uid)}" title="点击复制 UID（发送给 Telegram 机器人即可取回此便签与附件）">
                   🔑 UID: ${escapeHtml(m.uid)}
                 </button>
-                ${m.pinned ? '<span class="tag tag-warn">📌 置顶</span>' : ""}
+                <div style="display:flex; gap:5px; align-items:center;">
+                  ${atts.length ? `<span class="tag">📎 ${atts.length} 附件</span>` : ""}
+                  ${m.pinned ? '<span class="tag tag-warn">📌 置顶</span>' : ""}
+                </div>
               </div>
               <h3 class="memo-title">${escapeHtml(m.title)}</h3>
-              <div class="memo-body" style="margin-top: 9px;">${escapeHtml(m.content)}</div>
+              ${m.content ? `<div class="memo-body" style="margin-top: 9px;">${escapeHtml(m.content)}</div>` : ""}
+              ${renderAttachmentsHtml(atts, true)}
               ${
                 tags.length
                   ? `<div class="memo-tags" style="margin-top: 9px;">${tags
@@ -232,8 +575,8 @@
             <div class="memo-footer">
               <span class="memo-time">${escapeHtml(m.updated_at)}</span>
               <div class="card-actions">
-                <button type="button" class="btn btn-ghost btn-sm" data-copy-content="${m.id}" title="复制便签内容">📋 复制</button>
-                <button type="button" class="btn btn-ghost btn-sm" data-push-memo="${m.id}" title="立即推送此便签到 Telegram">✈️ 发到TG</button>
+                ${m.content ? `<button type="button" class="btn btn-ghost btn-sm" data-copy-content="${m.id}" title="复制便签文字">📋 复制</button>` : ""}
+                <button type="button" class="btn btn-ghost btn-sm" data-push-memo="${m.id}" title="立即推送此便签与附件到 Telegram">✈️ 发到TG</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-edit-memo="${m.id}">✏️ 编辑</button>
                 <button type="button" class="btn btn-danger-ghost btn-sm" data-del-memo="${m.id}">🗑️</button>
               </div>
@@ -241,6 +584,29 @@
           </article>
         `;
       })
+      .join("");
+    hydrateAttachmentImages(container);
+  }
+
+  function renderMemoExistingAtts() {
+    const box = $("#memo-att-existing");
+    if (!box) return;
+    if (!state.memoExistingAtts.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = state.memoExistingAtts
+      .map(
+        (a) => `
+        <div class="pending-chip">
+          <span>${a.is_image ? "🖼️" : "📄"}</span>
+          <span class="pending-chip-name" title="${escapeHtml(a.orig_name)}">${escapeHtml(a.orig_name)}</span>
+          <span class="pending-chip-size">${formatBytes(a.size_bytes)}</span>
+          <button type="button" class="pending-chip-rm" data-del-existing-att="${escapeHtml(a.id)}" title="永久删除此附件">✕</button>
+        </div>`
+      )
       .join("");
   }
 
@@ -251,6 +617,10 @@
   function resetMemoForm() {
     $("#memo-edit-id").value = "";
     $("#memo-form").reset();
+    state.memoPendingFiles = [];
+    state.memoExistingAtts = [];
+    renderMemoExistingAtts();
+    renderPendingFiles([], "#memo-att-pending", "memo");
     $("#memo-form-title").textContent = "✍️ 新建随身便签";
     $("#memo-submit-btn").textContent = "💾 保存便签";
   }
@@ -262,16 +632,324 @@
   }
 
   function startEditMemo(memo) {
+    resetMemoForm();
     $("#memo-edit-id").value = memo.id;
     $("#memo-uid").value = memo.uid;
     $("#memo-title").value = memo.title;
     $("#memo-tags").value = memo.tags || "";
-    $("#memo-content").value = memo.content;
+    $("#memo-content").value = memo.content || "";
     $("#memo-pinned").checked = Boolean(memo.pinned);
+    state.memoExistingAtts = [...(memo.attachments || [])];
+    renderMemoExistingAtts();
     $("#memo-form-title").textContent = `✏️ 编辑便签 [${memo.uid}]`;
     $("#memo-submit-btn").textContent = "💾 更新便签";
     $("#memo-modal").classList.remove("hidden");
     setTimeout(() => $("#memo-content").focus(), 60);
+  }
+
+  // ---------------- REAL-TIME TRANSFER (PHONE <-> PC) ----------------
+
+  function updateTransferSecurityBanner() {
+    const badge = $("#tr-sec-badge");
+    if (badge) {
+      if (state.isHttps) {
+        badge.className = "sec-pill https-ok";
+        badge.textContent = "🔒 HTTPS 传输加密 · 服务端静态加密保险库";
+      } else {
+        badge.className = "sec-pill http-warn";
+        badge.textContent = "🛡️ 服务端落盘加密 · 当前为 HTTP，传敏感信息请勾选 E2EE";
+      }
+    }
+    const keySpan = $("#e2ee-key-state");
+    if (keySpan) {
+      keySpan.textContent = state.e2eePass ? "已就绪 🔐" : "未设置";
+    }
+  }
+
+  function setSseStatus(statusText, dotClass) {
+    const dot = $("#tr-sse-dot");
+    const txt = $("#tr-sse-text");
+    if (dot) dot.className = `status-dot ${dotClass || ""}`;
+    if (txt) txt.textContent = statusText;
+  }
+
+  function stopTransferSSE() {
+    clearTimeout(state.sseRetryTimer);
+    state.sseRetryTimer = null;
+    if (state.sseAbortCtrl) {
+      try {
+        state.sseAbortCtrl.abort();
+      } catch {}
+      state.sseAbortCtrl = null;
+    }
+  }
+
+  function handleSseEvent(evt) {
+    if (!evt || !evt.type) return;
+    if (evt.type === "created" && evt.transfer) {
+      const idx = state.transfers.findIndex((t) => t.id === evt.transfer.id);
+      if (idx >= 0) state.transfers[idx] = evt.transfer;
+      else state.transfers.unshift(evt.transfer);
+      $("#badge-transfers").textContent = state.transfers.length;
+      renderTransfers();
+    } else if (evt.type === "updated" && evt.transfer) {
+      const idx = state.transfers.findIndex((t) => t.id === evt.transfer.id);
+      if (idx >= 0) state.transfers[idx] = evt.transfer;
+      renderTransfers();
+    } else if (evt.type === "deleted" && Array.isArray(evt.ids)) {
+      const rmSet = new Set(evt.ids.map(Number));
+      state.transfers = state.transfers.filter((t) => !rmSet.has(Number(t.id)));
+      $("#badge-transfers").textContent = state.transfers.length;
+      renderTransfers();
+    } else if (evt.type === "cleared") {
+      state.transfers = [];
+      $("#badge-transfers").textContent = "0";
+      renderTransfers();
+    }
+  }
+
+  async function startTransferSSE() {
+    stopTransferSSE();
+    if (!$("#login-overlay").classList.contains("hidden")) return;
+
+    const ctrl = new AbortController();
+    state.sseAbortCtrl = ctrl;
+    setSseStatus("正在建立实时通道...", "");
+
+    try {
+      const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+      const resp = await fetch("/api/transfer/stream", { headers, signal: ctrl.signal });
+      if (resp.status === 401) {
+        $("#login-overlay").classList.remove("hidden");
+        setSseStatus("需要重新解锁", "offline");
+        return;
+      }
+      if (!resp.ok || !resp.body) {
+        throw new Error(`SSE HTTP ${resp.status}`);
+      }
+
+      state.sseRetryDelay = 2000;
+      setSseStatus("实时同步已连接", "online");
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nlIdx;
+        while ((nlIdx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nlIdx).trim();
+          buf = buf.slice(nlIdx + 1);
+          if (line.startsWith("data:")) {
+            const rawJson = line.slice(5).trim();
+            if (rawJson) {
+              try {
+                handleSseEvent(JSON.parse(rawJson));
+              } catch {}
+            }
+          }
+        }
+      }
+      throw new Error("SSE stream closed");
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      setSseStatus("实时通道重连中...", "offline");
+      const delay = state.sseRetryDelay;
+      state.sseRetryDelay = Math.min(10000, state.sseRetryDelay * 1.6);
+      state.sseRetryTimer = setTimeout(async () => {
+        if ($("#login-overlay").classList.contains("hidden")) {
+          await loadTransfers().catch(() => {});
+          startTransferSSE();
+        }
+      }, delay);
+    }
+  }
+
+  async function loadTransfers() {
+    const res = await api("/api/transfers");
+    state.transfers = res.transfers || [];
+    if ($("#badge-transfers")) {
+      $("#badge-transfers").textContent = state.transfers.length;
+    }
+    renderTransfers();
+  }
+
+  function tryDecryptTransferText(tr) {
+    if (!tr.is_e2ee) return { ok: true, text: tr.content || "" };
+    if (state.e2eeUnlockedText[tr.id] !== undefined) {
+      return { ok: true, text: state.e2eeUnlockedText[tr.id] };
+    }
+    if (!tr.content) {
+      // File-only E2EE transfer: unlocked if we have a passphrase
+      const pass = state.e2eeCardPass[tr.id] || state.e2eePass;
+      return pass ? { ok: true, text: "" } : { ok: false, text: "" };
+    }
+    const pass = state.e2eeCardPass[tr.id] || state.e2eePass;
+    if (!pass || !window.TeleE2EE) return { ok: false, text: "" };
+    try {
+      const plain = window.TeleE2EE.decryptText(tr.content, tr.e2ee_meta, pass);
+      state.e2eeUnlockedText[tr.id] = plain;
+      state.e2eeCardPass[tr.id] = pass;
+      return { ok: true, text: plain };
+    } catch {
+      return { ok: false, text: "" };
+    }
+  }
+
+  function renderTransfers() {
+    const container = $("#transfer-list");
+    if (!container) return;
+
+    const burnedCardsHtml = state.burnedLocal
+      .map(
+        (b, idx) => `
+        <article class="tr-card is-burn">
+          <div class="tr-burned-banner">
+            <span>🔥 阅后即焚：已从服务器与加密磁盘永久销毁（仅当前屏幕临时保留）</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-dismiss-burned="${idx}">✕ 立即清除</button>
+          </div>
+          <div class="tr-card-head">
+            <div class="tr-meta-left">
+              <span class="tag">${escapeHtml(b.transfer.sender_device || "🌐 网页端")}</span>
+              <span>${escapeHtml(b.transfer.created_at)}</span>
+              ${b.transfer.is_e2ee ? '<span class="tag tag-green">🔐 端到端已解密</span>' : ""}
+            </div>
+            <div class="card-actions">
+              ${b.plainText ? `<button type="button" class="btn btn-primary btn-sm" data-copy-burned="${idx}">📋 一键复制</button>` : ""}
+            </div>
+          </div>
+          ${b.plainText ? `<div class="tr-text-box">${escapeHtml(b.plainText)}</div>` : ""}
+          ${renderAttachmentsHtml(b.transfer.attachments || [], true)}
+        </article>`
+      )
+      .join("");
+
+    if (!state.transfers.length && !state.burnedLocal.length) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <h3>⚡ 实时互传通道已就绪</h3>
+          <p>在手机或电脑任意一端发送文字、截图或文件，另一端打开本页即可毫秒级同步出现，支持一键复制、阅后即焚与端到端加密。</p>
+        </div>
+      `;
+      return;
+    }
+
+    const activeHtml = state.transfers
+      .map((tr) => {
+        const atts = tr.attachments || [];
+        const dec = tryDecryptTransferText(tr);
+
+        // Burn-After-Read masked card
+        if (tr.burn_after_read) {
+          return `
+            <article class="tr-card is-burn ${tr.is_e2ee ? "is-e2ee" : ""}">
+              <div class="tr-card-head">
+                <div class="tr-meta-left">
+                  <span class="tag">${escapeHtml(tr.sender_device || "🌐 网页端")}</span>
+                  <span>${escapeHtml(tr.created_at)}</span>
+                  <span class="tag tag-warn">🔥 阅后即焚</span>
+                  ${tr.is_e2ee ? '<span class="tag tag-green">🔐 端到端密文</span>' : ""}
+                  ${atts.length ? `<span class="tag">📎 ${atts.length} 附件</span>` : ""}
+                  <span class="tag">${formatTtlLeft(tr.ttl_left_sec)}</span>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-danger-ghost btn-sm" data-del-tr="${tr.id}" title="直接销毁">🗑️</button>
+                </div>
+              </div>
+              <div class="tr-locked-box">
+                <span class="muted" style="font-size:0.86rem;">🔥 私密阅后即焚内容（解锁查看或复制后，服务器立即永久销毁）</span>
+                <div class="btn-group">
+                  <button type="button" class="btn btn-primary btn-sm" data-reveal-burn="${tr.id}">🔥 解锁查看并销毁原件</button>
+                </div>
+              </div>
+            </article>
+          `;
+        }
+
+        // E2EE locked card (passphrase missing or mismatch)
+        if (tr.is_e2ee && !dec.ok) {
+          return `
+            <article class="tr-card is-e2ee">
+              <div class="tr-card-head">
+                <div class="tr-meta-left">
+                  <span class="tag">${escapeHtml(tr.sender_device || "🌐 网页端")}</span>
+                  <span>${escapeHtml(tr.created_at)}</span>
+                  <span class="tag tag-green">🔐 端到端密文</span>
+                  ${atts.length ? `<span class="tag">📎 ${atts.length} 加密附件</span>` : ""}
+                  <span class="tag">${formatTtlLeft(tr.ttl_left_sec)}</span>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-danger-ghost btn-sm" data-del-tr="${tr.id}" title="销毁">🗑️</button>
+                </div>
+              </div>
+              <div class="tr-locked-box">
+                <span class="muted" style="font-size:0.85rem;">🔐 此内容已在发送端加密，服务器无法读取。输入口令在本地解密：</span>
+                <div class="tr-unlock-inline">
+                  <input type="password" placeholder="输入端到端解密口令..." data-e2ee-input="${tr.id}" />
+                  <button type="button" class="btn btn-primary btn-sm" data-e2ee-unlock="${tr.id}">🔓 本地解密</button>
+                </div>
+              </div>
+            </article>
+          `;
+        }
+
+        const plainText = dec.text;
+        return `
+          <article class="tr-card ${tr.is_e2ee ? "is-e2ee" : ""}">
+            <div class="tr-card-head">
+              <div class="tr-meta-left">
+                <span class="tag">${escapeHtml(tr.sender_device || "🌐 网页端")}</span>
+                <span>${escapeHtml(tr.created_at)}</span>
+                ${tr.is_e2ee ? '<span class="tag tag-green">🔐 端到端已解密</span>' : ""}
+                <span class="tag">${formatTtlLeft(tr.ttl_left_sec)}</span>
+                ${
+                  tr.saved_memo_uid
+                    ? `<span class="tag tag-green">📌 已存便签 [${escapeHtml(tr.saved_memo_uid)}]</span>`
+                    : ""
+                }
+              </div>
+              <div class="card-actions">
+                ${
+                  plainText
+                    ? `<button type="button" class="btn btn-primary btn-sm" data-copy-tr="${tr.id}">📋 一键复制</button>`
+                    : ""
+                }
+                ${
+                  !tr.saved_memo_uid
+                    ? `<button type="button" class="btn btn-outline btn-sm" data-promote-tr="${tr.id}" title="将此条文字与所有图片/文件存入 TeleMemo 随身便签">📌 存入便签</button>`
+                    : ""
+                }
+                <button type="button" class="btn btn-danger-ghost btn-sm" data-del-tr="${tr.id}" title="立即销毁">🗑️</button>
+              </div>
+            </div>
+            ${plainText ? `<div class="tr-text-box">${escapeHtml(plainText)}</div>` : ""}
+            ${renderAttachmentsHtml(atts, true)}
+          </article>
+        `;
+      })
+      .join("");
+
+    container.innerHTML = burnedCardsHtml + activeHtml;
+    hydrateAttachmentImages(container);
+  }
+
+  function syncTransferOptionsUI() {
+    const isE2ee = $("#tr-e2ee").checked;
+    const saveMemoChk = $("#tr-save-memo");
+    const saveMemoLbl = $("#tr-save-memo-label");
+    if (isE2ee) {
+      saveMemoChk.checked = false;
+      saveMemoChk.disabled = true;
+      saveMemoLbl.classList.add("disabled-chip");
+    } else {
+      saveMemoChk.disabled = false;
+      saveMemoLbl.classList.remove("disabled-chip");
+    }
+    $("#tr-e2ee-note").classList.toggle("hidden", !isE2ee);
+    $("#tr-memo-opts").classList.toggle("hidden", !saveMemoChk.checked || isE2ee);
   }
 
   // ---------------- EVENTS ----------------
@@ -1139,6 +1817,22 @@
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
+    // Lock session button
+    $("#btn-lock-session").addEventListener("click", () => {
+      stopTransferSSE();
+      revokeAllBlobUrls();
+      state.token = "";
+      state.e2eePass = "";
+      state.e2eeUnlockedText = {};
+      state.e2eeCardPass = {};
+      state.burnedLocal = [];
+      localStorage.removeItem("telememo_token");
+      sessionStorage.removeItem("telememo_e2ee_pass");
+      $("#login-password").value = "";
+      $("#login-overlay").classList.remove("hidden");
+      showToast("已安全锁定当前会话");
+    });
+
     // Login form
     $("#login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1150,6 +1844,8 @@
         });
         state.token = res.token || "";
         localStorage.setItem("telememo_token", state.token);
+        state.authRequired = Boolean(state.token);
+        $("#btn-lock-session").classList.toggle("hidden", !state.authRequired);
         $("#login-overlay").classList.add("hidden");
         $("#login-error").classList.add("hidden");
         await initData();
@@ -1200,27 +1896,548 @@
       renderEvents();
     });
 
-    // Save / Update Memo
+    // Save / Update Memo (with optional encrypted image & file attachments)
     $("#memo-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const editId = $("#memo-edit-id").value;
+      const submitBtn = $("#memo-submit-btn");
+      const hasAtts = state.memoPendingFiles.length > 0 || state.memoExistingAtts.length > 0;
       const payload = {
         uid: $("#memo-uid").value.trim(),
         title: $("#memo-title").value.trim(),
         tags: $("#memo-tags").value.trim(),
         content: $("#memo-content").value.trim(),
         pinned: $("#memo-pinned").checked,
+        has_attachments: hasAtts,
       };
+      if (!payload.content && !hasAtts) {
+        showToast("便签内容和图片/文件附件不能同时为空", "error");
+        return;
+      }
+
+      const oldLabel = submitBtn.textContent;
+      submitBtn.disabled = true;
       try {
+        let memoObj;
         if (editId) {
-          await api(`/api/memos/${editId}`, { method: "PUT", body: JSON.stringify(payload) });
-          showToast(`便签 [${payload.uid}] 已更新`, "success");
+          const res = await api(`/api/memos/${editId}`, { method: "PUT", body: JSON.stringify(payload) });
+          memoObj = res.memo;
         } else {
-          await api("/api/memos", { method: "POST", body: JSON.stringify(payload) });
-          showToast(`便签 [${payload.uid}] 已保存！向机器人发送 ${payload.uid} 即可查询`, "success");
+          const res = await api("/api/memos", { method: "POST", body: JSON.stringify(payload) });
+          memoObj = res.memo;
         }
+
+        if (state.memoPendingFiles.length > 0) {
+          for (let i = 0; i < state.memoPendingFiles.length; i++) {
+            submitBtn.textContent = `加密上传附件 (${i + 1}/${state.memoPendingFiles.length})...`;
+            await uploadAttachment("memo", memoObj.id, state.memoPendingFiles[i]);
+          }
+        }
+
+        showToast(
+          editId
+            ? `便签 [${payload.uid}] 已更新`
+            : `便签 [${payload.uid}] 已保存！向机器人发送 ${payload.uid} 即可取回文字与附件`,
+          "success"
+        );
         resetMemoForm();
         closeMemoModal();
+        await loadMemos();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = oldLabel;
+      }
+    });
+
+    // Memo modal attachment dropzone & delete existing attachment
+    const bindDropzone = (zoneSel, inputSel, targetKey) => {
+      const zone = $(zoneSel);
+      const inp = $(inputSel);
+      if (!zone || !inp) return;
+      zone.addEventListener("click", (e) => {
+        if (e.target.closest(".pending-chip-rm")) return;
+        inp.click();
+      });
+      inp.addEventListener("change", () => {
+        appendFilesToQueue(inp.files, targetKey);
+        inp.value = "";
+      });
+      zone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        zone.classList.add("dragover");
+      });
+      zone.addEventListener("dragleave", () => zone.classList.remove("dragover"));
+      zone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        zone.classList.remove("dragover");
+        if (e.dataTransfer?.files?.length) {
+          appendFilesToQueue(e.dataTransfer.files, targetKey);
+        }
+      });
+    };
+    bindDropzone("#tr-dropzone", "#tr-file-input", "tr");
+    bindDropzone("#memo-att-dropzone", "#memo-att-input", "memo");
+
+    // Global paste handler for Ctrl+V screenshots in Transfer tab & Memo modal
+    document.addEventListener("paste", (e) => {
+      const items = e.clipboardData?.items;
+      if (!items || !items.length) return;
+      const pastedFiles = [];
+      for (const item of items) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) {
+            const named =
+              f.name && f.name !== "image.png"
+                ? f
+                : new File([f], makePastedFilename(f.type), { type: f.type || "image/png" });
+            pastedFiles.push(named);
+          }
+        }
+      }
+      if (!pastedFiles.length) return;
+
+      const memoOpen = !$("#memo-modal").classList.contains("hidden");
+      if (memoOpen) {
+        appendFilesToQueue(pastedFiles, "memo");
+        showToast(`📸 已将 ${pastedFiles.length} 个剪贴板文件加入便签附件`, "success");
+      } else if (state.activeTab === "transfer" && $("#login-overlay").classList.contains("hidden")) {
+        appendFilesToQueue(pastedFiles, "tr");
+        showToast(`📸 已将 ${pastedFiles.length} 个剪贴板文件加入互传队列`, "success");
+      }
+    });
+
+    // Remove pending file chip or existing memo attachment
+    document.addEventListener("click", async (e) => {
+      const rmPending = e.target.closest("[data-rm-pending]");
+      if (rmPending) {
+        const key = rmPending.dataset.rmPending;
+        const idx = Number(rmPending.dataset.rmIdx);
+        if (key === "tr") {
+          state.trPendingFiles.splice(idx, 1);
+          renderPendingFiles(state.trPendingFiles, "#tr-pending-files", "tr");
+        } else {
+          state.memoPendingFiles.splice(idx, 1);
+          renderPendingFiles(state.memoPendingFiles, "#memo-att-pending", "memo");
+        }
+        return;
+      }
+
+      const rmExAtt = e.target.closest("[data-del-existing-att]");
+      if (rmExAtt) {
+        const attId = rmExAtt.dataset.delExistingAtt;
+        if (!confirm("确定从加密保险库永久删除这个附件吗？")) return;
+        try {
+          await api(`/api/attachments/${encodeURIComponent(attId)}`, { method: "DELETE" });
+          state.memoExistingAtts = state.memoExistingAtts.filter((a) => a.id !== attId);
+          renderMemoExistingAtts();
+          await loadMemos();
+          showToast("附件已安全销毁");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+
+      // Preview image attachment in lightbox
+      const prevTile = e.target.closest("[data-preview-att]");
+      if (prevTile) {
+        const attId = prevTile.dataset.previewAtt;
+        const found = findAttachmentMetaById(attId);
+        if (!found) return;
+        try {
+          const entry = found.localBlob || (await fetchAttachmentBlob(found.att, found.pass));
+          openLightbox(entry);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+
+      // Download non-image (or encrypted) attachment via Authorization header
+      const dlBtn = e.target.closest("[data-dl-att]");
+      if (dlBtn) {
+        const attId = dlBtn.dataset.dlAtt;
+        const found = findAttachmentMetaById(attId);
+        if (!found) return;
+        try {
+          showToast("正在从加密保险库解密下载...");
+          const entry = found.localBlob || (await fetchAttachmentBlob(found.att, found.pass));
+          triggerBlobDownload(entry.blob, entry.origName);
+          showToast(`已下载：${entry.origName}`, "success");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      }
+    });
+
+    // Lightbox buttons
+    $("#lightbox-dl-btn").addEventListener("click", () => {
+      if (state.lightboxItem) {
+        triggerBlobDownload(state.lightboxItem.blob, state.lightboxItem.origName);
+      }
+    });
+    $("#lightbox-copy-btn").addEventListener("click", () => {
+      if (state.lightboxItem) {
+        copyImageBlob(state.lightboxItem.blob);
+      }
+    });
+
+    // ---------------- REAL-TIME TRANSFER HANDLERS ----------------
+
+    $("#tr-e2ee").addEventListener("change", () => {
+      if ($("#tr-e2ee").checked && !state.e2eePass) {
+        $("#e2ee-pass-input").value = "";
+        $("#e2ee-remember-local").checked = Boolean(localStorage.getItem("telememo_e2ee_pass"));
+        $("#e2ee-modal").classList.remove("hidden");
+      }
+      syncTransferOptionsUI();
+    });
+    $("#tr-save-memo").addEventListener("change", syncTransferOptionsUI);
+
+    $("#btn-e2ee-key").addEventListener("click", () => {
+      $("#e2ee-pass-input").value = state.e2eePass || "";
+      $("#e2ee-remember-local").checked = Boolean(localStorage.getItem("telememo_e2ee_pass"));
+      $("#e2ee-modal").classList.remove("hidden");
+      setTimeout(() => $("#e2ee-pass-input").focus(), 60);
+    });
+
+    $("#e2ee-key-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const pass = $("#e2ee-pass-input").value;
+      if (!pass) {
+        showToast("请输入端到端通信口令", "error");
+        return;
+      }
+      state.e2eePass = pass;
+      sessionStorage.setItem("telememo_e2ee_pass", pass);
+      if ($("#e2ee-remember-local").checked) {
+        localStorage.setItem("telememo_e2ee_pass", pass);
+      } else {
+        localStorage.removeItem("telememo_e2ee_pass");
+      }
+      state.e2eeUnlockedText = {};
+      updateTransferSecurityBanner();
+      $("#e2ee-modal").classList.add("hidden");
+      renderTransfers();
+      showToast("🔐 端到端加密口令已保存在本机浏览器", "success");
+    });
+
+    $("#btn-e2ee-clear").addEventListener("click", () => {
+      state.e2eePass = "";
+      state.e2eeUnlockedText = {};
+      state.e2eeCardPass = {};
+      sessionStorage.removeItem("telememo_e2ee_pass");
+      localStorage.removeItem("telememo_e2ee_pass");
+      $("#tr-e2ee").checked = false;
+      syncTransferOptionsUI();
+      updateTransferSecurityBanner();
+      $("#e2ee-modal").classList.add("hidden");
+      renderTransfers();
+      showToast("已清除本地端到端口令");
+    });
+
+    $("#tr-content").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        $("#transfer-form").requestSubmit();
+      }
+    });
+
+    $("#transfer-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rawText = $("#tr-content").value.trim();
+      const files = [...state.trPendingFiles];
+      if (!rawText && !files.length) {
+        showToast("请输入传输文字或选择要发送的图片/文件", "error");
+        return;
+      }
+
+      const isE2ee = $("#tr-e2ee").checked;
+      if (isE2ee && !state.e2eePass) {
+        $("#e2ee-modal").classList.remove("hidden");
+        showToast("请先设置端到端加密口令", "info");
+        return;
+      }
+
+      const saveToMemo = !isE2ee && $("#tr-save-memo").checked;
+      const memoOpts = {
+        uid: $("#tr-memo-uid").value.trim(),
+        title: $("#tr-memo-title").value.trim(),
+        tags: $("#tr-memo-tags").value.trim() || "极速互传",
+      };
+      const ttlMinutes = Number($("#tr-ttl").value || 1440);
+      const burnAfterRead = $("#tr-burn").checked;
+
+      const sendBtn = $("#btn-tr-send");
+      const oldTxt = sendBtn.textContent;
+      sendBtn.disabled = true;
+
+      try {
+        let sendContent = rawText;
+        let e2eeMeta = "";
+        if (isE2ee && rawText) {
+          sendBtn.textContent = "🔐 本地加密中...";
+          const enc = window.TeleE2EE.encryptText(rawText, state.e2eePass);
+          sendContent = enc.cipherB64;
+          e2eeMeta = enc.meta;
+        }
+
+        const createPayload = {
+          content: sendContent,
+          sender_device: detectDeviceLabel(),
+          is_e2ee: isE2ee,
+          e2ee_meta: e2eeMeta,
+          burn_after_read: burnAfterRead,
+          ttl_minutes: ttlMinutes,
+          has_attachments: files.length > 0,
+          defer_publish: files.length > 0,
+          save_to_memo: files.length === 0 ? saveToMemo : false,
+          memo_opts: memoOpts,
+        };
+
+        sendBtn.textContent = files.length ? "创建传输..." : "⚡ 发送中...";
+        let res = await api("/api/transfers", { method: "POST", body: JSON.stringify(createPayload) });
+        const trId = res.transfer.id;
+
+        if (files.length > 0) {
+          try {
+            for (let i = 0; i < files.length; i++) {
+              sendBtn.textContent = isE2ee
+                ? `🔐 加密上传 (${i + 1}/${files.length})...`
+                : `⬆️ 上传附件 (${i + 1}/${files.length})...`;
+              await uploadAttachment("transfer", trId, files[i], isE2ee ? state.e2eePass : "");
+            }
+            sendBtn.textContent = "📡 推送同步...";
+            res = await api(`/api/transfers/${trId}/finalize`, {
+              method: "POST",
+              body: JSON.stringify({ save_to_memo: saveToMemo, memo_opts: memoOpts }),
+            });
+          } catch (uploadErr) {
+            await api(`/api/transfers/${trId}`, { method: "DELETE" }).catch(() => {});
+            throw uploadErr;
+          }
+        }
+
+        if (res.transfer) {
+          handleSseEvent({ type: "created", transfer: res.transfer });
+        }
+
+        $("#tr-content").value = "";
+        state.trPendingFiles = [];
+        renderPendingFiles([], "#tr-pending-files", "tr");
+        $("#tr-memo-uid").value = "";
+        $("#tr-memo-title").value = "";
+
+        if (res.memo) {
+          await loadMemos();
+          showToast(`⚡ 已实时发送，并存入便签 [${res.memo.uid}]！`, "success");
+        } else {
+          showToast(isE2ee ? "🔐 端到端加密内容已实时推送！" : "⚡ 已实时发送到所有设备！", "success");
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        sendBtn.disabled = false;
+        sendBtn.textContent = oldTxt;
+      }
+    });
+
+    $("#btn-tr-refresh").addEventListener("click", async () => {
+      await loadTransfers();
+      if (!state.sseAbortCtrl) startTransferSSE();
+      showToast("已同步最新互传记录");
+    });
+
+    $("#btn-tr-clear-all").addEventListener("click", async () => {
+      if (!state.transfers.length && !state.burnedLocal.length) return;
+      if (!confirm("确定清空并从加密保险库永久销毁全部互传暂存记录吗？（已存入随身便签的内容不受影响）")) return;
+      try {
+        await api("/api/transfers", { method: "DELETE" });
+        state.transfers = [];
+        state.burnedLocal = [];
+        $("#badge-transfers").textContent = "0";
+        renderTransfers();
+        showToast("全部互传暂存已安全清空", "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    // Transfer cards click delegation
+    $("#transfer-list").addEventListener("click", async (e) => {
+      const dismissBurn = e.target.closest("[data-dismiss-burned]");
+      if (dismissBurn) {
+        state.burnedLocal.splice(Number(dismissBurn.dataset.dismissBurned), 1);
+        renderTransfers();
+        return;
+      }
+
+      const copyBurn = e.target.closest("[data-copy-burned]");
+      if (copyBurn) {
+        const b = state.burnedLocal[Number(copyBurn.dataset.copyBurned)];
+        if (b?.plainText) copyText(b.plainText, "内容");
+        return;
+      }
+
+      const revealBurn = e.target.closest("[data-reveal-burn]");
+      if (revealBurn) {
+        const tid = Number(revealBurn.dataset.revealBurn);
+        const tr = state.transfers.find((x) => x.id === tid);
+        if (!tr) return;
+
+        let pass = state.e2eeCardPass[tid] || state.e2eePass || "";
+        if (tr.is_e2ee && !pass) {
+          pass = prompt("此阅后即焚记录已启用端到端加密，请输入解密口令：") || "";
+          if (!pass) return;
+        }
+
+        revealBurn.disabled = true;
+        try {
+          let plainText = tr.content || "";
+          if (tr.is_e2ee && tr.content) {
+            plainText = window.TeleE2EE.decryptText(tr.content, tr.e2ee_meta, pass);
+          }
+          // Pre-download all attachments into browser memory BEFORE burning on server
+          const blobs = {};
+          for (const att of tr.attachments || []) {
+            blobs[att.id] = await fetchAttachmentBlob(att, pass);
+          }
+          await api(`/api/transfers/${tid}/burn`, { method: "POST" });
+          state.transfers = state.transfers.filter((x) => x.id !== tid);
+          state.burnedLocal.unshift({ transfer: tr, plainText, pass, blobs });
+          $("#badge-transfers").textContent = state.transfers.length;
+          renderTransfers();
+          showToast("🔥 已解锁查看，服务器原件已永久销毁！", "success");
+        } catch (err) {
+          showToast(err.message, "error");
+        } finally {
+          revealBurn.disabled = false;
+        }
+        return;
+      }
+
+      const unlockBtn = e.target.closest("[data-e2ee-unlock]");
+      if (unlockBtn) {
+        const tid = Number(unlockBtn.dataset.e2eeUnlock);
+        const tr = state.transfers.find((x) => x.id === tid);
+        const inp = $(`[data-e2ee-input="${tid}"]`);
+        const pass = inp ? inp.value : "";
+        if (!tr || !pass) {
+          showToast("请输入解密口令", "error");
+          return;
+        }
+        try {
+          if (tr.content) {
+            const plain = window.TeleE2EE.decryptText(tr.content, tr.e2ee_meta, pass);
+            state.e2eeUnlockedText[tid] = plain;
+          } else if (tr.attachments && tr.attachments.length) {
+            // Verify passphrase against first attachment
+            await fetchAttachmentBlob(tr.attachments[0], pass);
+          }
+          state.e2eeCardPass[tid] = pass;
+          if (!state.e2eePass) {
+            state.e2eePass = pass;
+            sessionStorage.setItem("telememo_e2ee_pass", pass);
+            updateTransferSecurityBanner();
+          }
+          renderTransfers();
+          showToast("🔓 本地解密成功！", "success");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+
+      const copyTrBtn = e.target.closest("[data-copy-tr]");
+      if (copyTrBtn) {
+        const tid = Number(copyTrBtn.dataset.copyTr);
+        const tr = state.transfers.find((x) => x.id === tid);
+        if (!tr) return;
+        const dec = tryDecryptTransferText(tr);
+        if (dec.ok && dec.text) copyText(dec.text, "互传内容");
+        return;
+      }
+
+      const promBtn = e.target.closest("[data-promote-tr]");
+      if (promBtn) {
+        const tid = Number(promBtn.dataset.promoteTr);
+        const tr = state.transfers.find((x) => x.id === tid);
+        if (!tr) return;
+        $("#promote-tr-id").value = String(tid);
+        $("#promote-uid").value = "";
+        $("#promote-title").value = "";
+        $("#promote-tags").value = "极速互传";
+        $("#promote-memo-modal").classList.remove("hidden");
+        setTimeout(() => $("#promote-uid").focus(), 60);
+        return;
+      }
+
+      const delTrBtn = e.target.closest("[data-del-tr]");
+      if (delTrBtn) {
+        const tid = Number(delTrBtn.dataset.delTr);
+        try {
+          await api(`/api/transfers/${tid}`, { method: "DELETE" });
+          state.transfers = state.transfers.filter((x) => x.id !== tid);
+          $("#badge-transfers").textContent = state.transfers.length;
+          renderTransfers();
+          showToast("已销毁该条互传记录");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      }
+    });
+
+    // Promote Transfer -> TeleMemo Memo form submit (works for both normal and decrypted E2EE!)
+    $("#promote-memo-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const tid = Number($("#promote-tr-id").value);
+      const tr = state.transfers.find((x) => x.id === tid);
+      if (!tr) return;
+      const uid = $("#promote-uid").value.trim();
+      const title = $("#promote-title").value.trim();
+      const tags = $("#promote-tags").value.trim() || "极速互传";
+
+      try {
+        if (!tr.is_e2ee) {
+          const res = await api(`/api/transfers/${tid}/promote`, {
+            method: "POST",
+            body: JSON.stringify({ uid, title, tags }),
+          });
+          showToast(res.message, "success");
+          if (res.transfer) handleSseEvent({ type: "updated", transfer: res.transfer });
+        } else {
+          // Client-decrypted E2EE -> save decrypted text & attachments to Memo vault
+          const dec = tryDecryptTransferText(tr);
+          if (!dec.ok) throw new Error("请先解密后再存入便签");
+          const pass = state.e2eeCardPass[tid] || state.e2eePass || "";
+          const atts = tr.attachments || [];
+          const chars = "abcdefghjkmnpqrstuvwxyz23456789";
+          let finalUid = uid;
+          if (!finalUid) {
+            finalUid = "t";
+            for (let i = 0; i < 4; i++) finalUid += chars[Math.floor(Math.random() * chars.length)];
+          }
+          const created = await api("/api/memos", {
+            method: "POST",
+            body: JSON.stringify({
+              uid: finalUid,
+              title: title || (atts[0]?.orig_name?.slice(0, 32) || ""),
+              content: dec.text,
+              tags,
+              has_attachments: atts.length > 0,
+            }),
+          });
+          for (const a of atts) {
+            const entry = await fetchAttachmentBlob(a, pass);
+            const f = new File([entry.blob], a.orig_name, { type: a.mime_type });
+            await uploadAttachment("memo", created.memo.id, f);
+          }
+          showToast(`已解密并存入随身便签 [${created.memo.uid}]！`, "success");
+        }
+        $("#promote-memo-modal").classList.add("hidden");
         await loadMemos();
       } catch (err) {
         showToast(err.message, "error");
@@ -1517,6 +2734,9 @@
         if (typeof res.auth_token === "string") {
           state.token = res.auth_token;
           localStorage.setItem("telememo_token", state.token);
+          state.authRequired = Boolean(state.token);
+          $("#btn-lock-session").classList.toggle("hidden", !state.authRequired);
+          startTransferSSE();
         }
         showToast(res.message, "success");
         await loadSettings();
@@ -1585,6 +2805,9 @@
         if (typeof res.auth_token === "string") {
           state.token = res.auth_token;
           localStorage.setItem("telememo_token", state.token);
+          state.authRequired = Boolean(state.token);
+          $("#btn-lock-session").classList.toggle("hidden", !state.authRequired);
+          startTransferSSE();
         }
         showToast(res.message, "success");
         fileInput.value = "";
@@ -1877,7 +3100,10 @@
   }
 
   async function initData() {
-    await Promise.all([loadOverview(true), loadMemos(), loadEvents(), loadSavings()]);
+    updateTransferSecurityBanner();
+    syncTransferOptionsUI();
+    await Promise.all([loadOverview(true), loadMemos(), loadTransfers(), loadEvents(), loadSavings()]);
+    startTransferSSE();
   }
 
   async function boot() {
@@ -1888,6 +3114,10 @@
         headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
       }).then((r) => r.json());
 
+      state.authRequired = Boolean(auth.auth_required);
+      state.isHttps = Boolean(auth.is_https) || window.location.protocol === "https:";
+      $("#btn-lock-session").classList.toggle("hidden", !state.authRequired);
+
       if (auth.auth_required && !auth.authenticated) {
         $("#login-overlay").classList.remove("hidden");
         return;
@@ -1896,6 +3126,14 @@
     } catch (e) {
       showToast("连接后端服务失败，请确认服务已启动", "error");
     }
+
+    // Immediate sync when returning to mobile/desktop tab
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && $("#login-overlay").classList.contains("hidden")) {
+        loadTransfers().catch(() => {});
+        if (!state.sseAbortCtrl) startTransferSSE();
+      }
+    });
 
     // Periodic status sync every 30s
     setInterval(() => {
