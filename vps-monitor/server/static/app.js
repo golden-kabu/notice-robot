@@ -67,16 +67,24 @@
 
   if (!PAGE_SIZES[state.layout]) state.layout = "2x2";
 
+  const ALLOWED_CSS_VARS = new Set(Object.keys(THEME_PRESETS.gold));
+  const SAFE_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgba?\([0-9., %\s]+\))$/;
+
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-  function esc(val) {
-    return String(val ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearAndMount(container, content) {
+    while (container.firstChild) {
+      container.removeChild(container.firstChild);
+    }
+    if (content) container.appendChild(content);
   }
 
   function safeHttpUrl(raw) {
@@ -145,9 +153,16 @@
 
   function applyTheme(themeObj) {
     if (!themeObj || !themeObj.vars) return;
+    const merged = Object.assign({}, THEME_PRESETS.gold);
+    for (const [k, rawVal] of Object.entries(themeObj.vars)) {
+      const val = String(rawVal || "").trim();
+      if (ALLOWED_CSS_VARS.has(k) && SAFE_COLOR_RE.test(val)) {
+        merged[k] = val;
+      }
+    }
     state.theme = {
       preset: themeObj.preset || "gold",
-      vars: Object.assign({}, THEME_PRESETS.gold, themeObj.vars),
+      vars: merged,
     };
     const root = document.documentElement;
     for (const [k, v] of Object.entries(state.theme.vars)) {
@@ -194,7 +209,21 @@
     return "";
   }
 
-  function renderNodeCard(n) {
+  function createMetricRow(label, valueText, pct) {
+    const row = el("div", "metric-row");
+    const top = el("div", "metric-top");
+    top.append(el("span", "metric-label", label), el("span", "metric-val mono", valueText));
+    const track = el("div", "bar-track");
+    const cls = barClass(pct);
+    const fill = el("div", cls ? `bar-fill ${cls}` : "bar-fill");
+    const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+    fill.style.width = `${clamped}%`;
+    track.appendChild(fill);
+    row.append(top, track);
+    return row;
+  }
+
+  function createNodeCard(n) {
     const title = n.display_name || n.hostname || n.node_id;
     const statusCls = n.online ? "online" : "offline";
     const statusTxt = n.online ? "在线" : n.age_sec != null ? `离线 (${Math.floor(n.age_sec / 60)}分前)` : "离线";
@@ -207,97 +236,121 @@
     const daysHint = fmtDaysLeft(n.expire_date);
     const hasMeta = Boolean(n.expire_date || safeUrl || n.memo_uid || n.notes);
 
-    return `
-      <article class="node-card metal-card">
-        <div class="node-head">
-          <div>
-            <h2 class="node-name metal-text">${esc(title)}</h2>
-            <div class="node-sub mono">${esc(n.hostname)} · ID: ${esc(n.node_id)}${n.online ? ` · 运行 ${fmtUptime(n.uptime_sec)}` : ""}</div>
-          </div>
-          <span class="status-chip ${statusCls}"><i class="dot"></i>${esc(statusTxt)}</span>
-        </div>
+    const card = el("article", "node-card metal-card");
 
-        <div class="metrics-stack">
-          <div class="metric-row">
-            <div class="metric-top">
-              <span class="metric-label">CPU 使用率</span>
-              <span class="metric-val mono">${Number(n.cpu_pct || 0).toFixed(1)}%</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill ${barClass(n.cpu_pct)}" style="width:${Math.min(100, n.cpu_pct || 0)}%"></div></div>
-          </div>
+    const head = el("div", "node-head");
+    const headLeft = el("div");
+    headLeft.append(
+      el("h2", "node-name metal-text", title),
+      el(
+        "div",
+        "node-sub mono",
+        `${n.hostname || ""} · ID: ${n.node_id || ""}${n.online ? ` · 运行 ${fmtUptime(n.uptime_sec)}` : ""}`
+      )
+    );
+    const chip = el("span", `status-chip ${statusCls}`);
+    chip.append(el("i", "dot"), document.createTextNode(statusTxt));
+    head.append(headLeft, chip);
+    card.appendChild(head);
 
-          <div class="metric-row">
-            <div class="metric-top">
-              <span class="metric-label">内存使用率</span>
-              <span class="metric-val mono">${Number(n.mem_pct || 0).toFixed(1)}% (${fmtBytes(n.mem_used_bytes)} / ${fmtBytes(n.mem_total_bytes)})</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill ${barClass(n.mem_pct)}" style="width:${Math.min(100, n.mem_pct || 0)}%"></div></div>
-          </div>
+    const metrics = el("div", "metrics-stack");
+    metrics.append(
+      createMetricRow("CPU 使用率", `${Number(n.cpu_pct || 0).toFixed(1)}%`, n.cpu_pct),
+      createMetricRow(
+        "内存使用率",
+        `${Number(n.mem_pct || 0).toFixed(1)}% (${fmtBytes(n.mem_used_bytes)} / ${fmtBytes(n.mem_total_bytes)})`,
+        n.mem_pct
+      ),
+      createMetricRow(
+        "磁盘使用率 (/)",
+        `${Number(n.disk_pct || 0).toFixed(1)}% (${fmtBytes(n.disk_used_bytes)} / ${fmtBytes(n.disk_total_bytes)})`,
+        n.disk_pct
+      )
+    );
+    card.appendChild(metrics);
 
-          <div class="metric-row">
-            <div class="metric-top">
-              <span class="metric-label">磁盘使用率 (/)</span>
-              <span class="metric-val mono">${Number(n.disk_pct || 0).toFixed(1)}% (${fmtBytes(n.disk_used_bytes)} / ${fmtBytes(n.disk_total_bytes)})</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill ${barClass(n.disk_pct)}" style="width:${Math.min(100, n.disk_pct || 0)}%"></div></div>
-          </div>
-        </div>
+    const netBox = el("div", "net-box");
+    const rxCell = el("div", "net-cell");
+    rxCell.append(el("span", "", "实时下行 (RX)"), el("strong", "mono metal-text", `↓ ${fmtRate(n.rx_bps)}`));
+    const txCell = el("div", "net-cell");
+    txCell.append(el("span", "", "实时上行 (TX)"), el("strong", "mono metal-text", `↑ ${fmtRate(n.tx_bps)}`));
+    netBox.append(rxCell, txCell, el("div", "iface-note mono", `非 lo 网卡汇总：${ifaceTxt}`));
+    card.appendChild(netBox);
 
-        <div class="net-box">
-          <div class="net-cell">
-            <span>实时下行 (RX)</span>
-            <strong class="mono metal-text">↓ ${fmtRate(n.rx_bps)}</strong>
-          </div>
-          <div class="net-cell">
-            <span>实时上行 (TX)</span>
-            <strong class="mono metal-text">↑ ${fmtRate(n.tx_bps)}</strong>
-          </div>
-          <div class="iface-note mono">非 lo 网卡汇总：${esc(ifaceTxt)}</div>
-        </div>
+    if (state.showCumul) {
+      const cumulBox = el("div", "cumul-box mono");
+      const mLine = el("div", "cumul-line");
+      mLine.append(
+        el("span", "", `本月累计 (${n.monthly_ym || "--"})`),
+        el("strong", "", `↓ ${fmtBytes(n.monthly_rx_bytes)} · ↑ ${fmtBytes(n.monthly_tx_bytes)} · 共 ${fmtBytes(mTotal)}`)
+      );
+      const cLine = el("div", "cumul-line");
+      const quotaDetail = hasQuota
+        ? ` / ${n.monthly_quota_gb} GB · 剩 ${fmtBytes(n.quota_remaining_bytes)}`
+        : " (未设配额)";
+      cLine.append(
+        el("span", "", `计费周期 (${n.cycle_start || "--"} 起)`),
+        el("strong", "", `${fmtBytes(cTotal)}${quotaDetail}`)
+      );
+      cumulBox.append(mLine, cLine);
+      if (hasQuota) {
+        const qTrack = el("div", "bar-track");
+        const qCls = barClass(n.quota_used_pct || 0);
+        const qFill = el("div", qCls ? `bar-fill ${qCls}` : "bar-fill");
+        qFill.style.width = `${Math.max(0, Math.min(100, Number(n.quota_used_pct || 0)))}%`;
+        qTrack.appendChild(qFill);
+        cumulBox.appendChild(qTrack);
+      }
+      card.appendChild(cumulBox);
+    }
 
-        ${
-          state.showCumul
-            ? `<div class="cumul-box mono">
-                <div class="cumul-line">
-                  <span>本月累计 (${esc(n.monthly_ym)})</span>
-                  <strong>↓ ${fmtBytes(n.monthly_rx_bytes)} · ↑ ${fmtBytes(n.monthly_tx_bytes)} · 共 ${fmtBytes(mTotal)}</strong>
-                </div>
-                <div class="cumul-line">
-                  <span>计费周期 (${esc(n.cycle_start)} 起)</span>
-                  <strong>${fmtBytes(cTotal)}${
-                    hasQuota
-                      ? ` / ${n.monthly_quota_gb} GB · 剩 ${fmtBytes(n.quota_remaining_bytes)}`
-                      : " (未设配额)"
-                  }</strong>
-                </div>
-                ${
-                  hasQuota
-                    ? `<div class="bar-track"><div class="bar-fill ${barClass(n.quota_used_pct || 0)}" style="width:${Math.min(100, n.quota_used_pct || 0)}%"></div></div>`
-                    : ""
-                }
-              </div>`
-            : ""
+    const metaBox = el("div", "meta-box");
+    if (hasMeta) {
+      if (n.expire_date || n.memo_uid || safeUrl) {
+        const metaGrid = el("div", "meta-grid");
+        if (n.expire_date) {
+          const tag = el("span", "meta-tag");
+          tag.append(el("span", "", "到期："), el("strong", "mono", n.expire_date));
+          if (daysHint) tag.appendChild(document.createTextNode(` (${daysHint})`));
+          metaGrid.appendChild(tag);
         }
+        if (n.memo_uid) {
+          const tag = el("span", "meta-tag");
+          tag.append(el("span", "", "便签编号："), el("strong", "mono", n.memo_uid));
+          metaGrid.appendChild(tag);
+        }
+        if (safeUrl) {
+          const tag = el("span", "meta-tag");
+          const link = el("a", "meta-link", "打开链接 ↗");
+          link.href = safeUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          tag.append(el("span", "", "网站："), link);
+          metaGrid.appendChild(tag);
+        }
+        metaBox.appendChild(metaGrid);
+      }
+      if (n.notes) {
+        metaBox.appendChild(el("div", "meta-notes", n.notes));
+      }
+    } else {
+      const emptyMeta = el("span", "", "暂无备注信息（可点击右下角配置过期时间、关联网站、便签编号与自由备注）");
+      emptyMeta.style.color = "var(--text-muted)";
+      metaBox.appendChild(emptyMeta);
+    }
+    card.appendChild(metaBox);
 
-        <div class="meta-box">
-          ${
-            hasMeta
-              ? `<div class="meta-grid">
-                  ${n.expire_date ? `<span class="meta-tag"><span>到期：</span><strong class="mono">${esc(n.expire_date)}</strong>${daysHint ? ` (${esc(daysHint)})` : ""}</span>` : ""}
-                  ${n.memo_uid ? `<span class="meta-tag"><span>便签编号：</span><strong class="mono">${esc(n.memo_uid)}</strong></span>` : ""}
-                  ${safeUrl ? `<span class="meta-tag"><span>网站：</span><a class="meta-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">打开链接 ↗</a></span>` : ""}
-                </div>
-                ${n.notes ? `<div class="meta-notes">${esc(n.notes)}</div>` : ""}`
-              : `<span style="color:var(--text-muted)">暂无备注信息（可点击右下角配置过期时间、关联网站、便签编号与自由备注）</span>`
-          }
-        </div>
+    const foot = el("div", "node-foot");
+    foot.appendChild(
+      el("span", "mono", n.last_seen_ts ? `最近上报 ${new Date(n.last_seen_ts * 1000).toLocaleTimeString()}` : "等待上报")
+    );
+    const editBtn = el("button", "btn btn-outline btn-sm", "编辑备注");
+    editBtn.type = "button";
+    editBtn.dataset.editNode = String(n.node_id || "");
+    foot.appendChild(editBtn);
+    card.appendChild(foot);
 
-        <div class="node-foot">
-          <span class="mono">${n.last_seen_ts ? `最近上报 ${new Date(n.last_seen_ts * 1000).toLocaleTimeString()}` : "等待上报"}</span>
-          <button type="button" class="btn btn-outline btn-sm" data-edit-node="${esc(n.node_id)}">编辑备注</button>
-        </div>
-      </article>
-    `;
+    return card;
   }
 
   function renderNodes() {
@@ -310,12 +363,18 @@
 
     if (!state.nodes.length) {
       $("#pager-bar").classList.add("hidden");
-      stage.innerHTML = `
-        <div class="empty-state metal-card">
-          <h2 class="metal-text">尚未收到任何被监控 VPS 上报</h2>
-          <p>在被监控 Linux VPS 上以非 root 用户 <code>monitor</code> 启动 Agent，通过 HTTPS POST 推送至 <code>/api/v1/ingest</code> 后节点将自动呈现。</p>
-        </div>
-      `;
+      const emptyBox = el("div", "empty-state metal-card");
+      emptyBox.appendChild(el("h2", "metal-text", "尚未收到任何被监控 VPS 上报"));
+      const emptyP = el("p");
+      emptyP.append(
+        document.createTextNode("在被监控 Linux VPS 上以非 root 用户 "),
+        el("code", "", "monitor"),
+        document.createTextNode(" 启动 Agent，通过 HTTPS POST 推送至 "),
+        el("code", "", "/api/v1/ingest"),
+        document.createTextNode(" 后节点将自动呈现。")
+      );
+      emptyBox.appendChild(emptyP);
+      clearAndMount(stage, emptyBox);
       return;
     }
 
@@ -339,7 +398,11 @@
       $("#btn-next-page").disabled = state.page >= totalPages;
     }
 
-    stage.innerHTML = slice.map(renderNodeCard).join("");
+    const frag = document.createDocumentFragment();
+    for (const node of slice) {
+      frag.appendChild(createNodeCard(node));
+    }
+    clearAndMount(stage, frag);
   }
 
   async function refreshState(silent = false) {
@@ -489,7 +552,8 @@
     document.addEventListener("click", (e) => {
       const closeBtn = e.target.closest("[data-close-modal]");
       if (closeBtn) {
-        $(`#${closeBtn.dataset.closeModal}`).classList.add("hidden");
+        const targetModal = document.getElementById(closeBtn.dataset.closeModal);
+        if (targetModal) targetModal.classList.add("hidden");
         return;
       }
       if (e.target.classList.contains("modal-backdrop")) {

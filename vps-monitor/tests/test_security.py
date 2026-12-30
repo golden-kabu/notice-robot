@@ -5,13 +5,20 @@ Strictly uses a local temporary folder under `vps-monitor/_tmp_test` (never touc
 """
 
 import ast
+import datetime
+import http.client
 import importlib.util
 import io
+import ipaddress
 import json
 import re
 import shutil
 import ssl
+import subprocess
 import sys
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -305,7 +312,7 @@ def assert_no_external_urls(fname: str, raw_txt: str, kind: str):
 
 
 def test_agent_static_security_audit():
-    print("[1/8] Auditing agent/agent.py AST, urlopen body-read guard, read-only open modes & keywords...")
+    print("[1/9] Auditing agent/agent.py AST, urlopen body-read guard, read-only open modes & keywords...")
     src = AGENT_PATH.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(AGENT_PATH))
 
@@ -374,7 +381,7 @@ def test_agent_static_security_audit():
 
 
 def test_runtime_non_root_and_agent_guards():
-    print("[2/8] Testing Agent & Server non-root UID refusal and Agent plaintext HTTP rejection...")
+    print("[2/9] Testing Agent & Server non-root UID refusal and Agent plaintext HTTP rejection...")
     agent_mod = load_module("vps_mon_agent", AGENT_PATH)
     server_mod = load_module("vps_mon_server_guard", SERVER_PATH)
 
@@ -443,7 +450,7 @@ def make_fake_server(server_mod, cfg: dict, db_name: str):
 
 
 def test_server_config_plaintext_whitelist_and_ingest():
-    print("[3/8] Testing config validation, plaintext HTTP refusal, admin IP whitelist & exact 204 ingest...")
+    print("[3/9] Testing config validation, plaintext HTTP refusal, admin IP whitelist & exact 204 ingest...")
     server_mod = load_module("vps_mon_server", SERVER_PATH)
     admin_hash = server_mod.hash_password("SuperStrong#Pass2026")
     agent_token = "9" * 64
@@ -580,7 +587,7 @@ def test_server_config_plaintext_whitelist_and_ingest():
 
 
 def test_local_proxy_bypass_protection(server_mod, default_srv, base_env):
-    print("[4/8] Testing same-host proxy bypass defense (default OFF + right-to-left XFF when ON)...")
+    print("[4/9] Testing same-host proxy bypass defense (default OFF + right-to-left XFF when ON)...")
     # A. Default TRUST_LOCAL_TLS_PROXY=0: loopback peer carrying ANY proxy header MUST be rejected 403 empty body
     for lp, hdrs in (
         ("127.0.0.1", {"X-Forwarded-For": "203.0.113.5"}),
@@ -679,11 +686,57 @@ def test_local_proxy_bypass_protection(server_mod, default_srv, base_env):
         is_tls=False,
     )
     assert st == 403 and body == b""
+
+    # C. Direct-TLS backend + TRUST_LOCAL_TLS_PROXY=1 (e.g. Caddy/Nginx -> https://127.0.0.1:8443 while Agents use 0.0.0.0:8443)
+    tls_proxy_cfg = server_mod.load_server_config({
+        **base_env,
+        "BIND_HOST": "0.0.0.0",
+        "TRUST_LOCAL_TLS_PROXY": "1",
+        "ADMIN_ALLOWED_IPS": "203.0.113.10",
+    })
+    server_mod.validate_server_config(tls_proxy_cfg)
+    tls_proxy_srv = make_fake_server(server_mod, tls_proxy_cfg, "monitor_tls_proxy.db")
+
+    # Plaintext MUST still be refused when TLS certs are configured, even from 127.0.0.1 + X-Forwarded-Proto: https
+    st, _, body = send_http(
+        server_mod, tls_proxy_srv, "GET", "/api/v1/session",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.10"},
+        peer_ip="127.0.0.1",
+        is_tls=False,
+    )
+    assert st == 400 and body == b""
+
+    # Direct TLS from local proxy with valid right-to-left XFF -> 200
+    st, _, _ = send_http(
+        server_mod, tls_proxy_srv, "GET", "/api/v1/session",
+        headers={"X-Forwarded-For": "198.51.100.9, 203.0.113.10"},
+        peer_ip="127.0.0.1",
+        is_tls=True,
+    )
+    assert st == 200
+
+    # Spoofed leftmost XFF over direct TLS -> 403
+    st, _, body = send_http(
+        server_mod, tls_proxy_srv, "GET", "/api/v1/session",
+        headers={"X-Forwarded-For": "203.0.113.10, 198.51.100.9"},
+        peer_ip="127.0.0.1",
+        is_tls=True,
+    )
+    assert st == 403 and body == b""
+
+    # Remote external peer spoofing XFF over direct TLS -> 403
+    st, _, body = send_http(
+        server_mod, tls_proxy_srv, "GET", "/api/v1/session",
+        headers={"X-Forwarded-For": "203.0.113.10"},
+        peer_ip="198.51.100.9",
+        is_tls=True,
+    )
+    assert st == 403 and body == b""
     print("   OK")
 
 
 def test_admin_auth_cookie_csrf_and_persistence(server_mod, srv):
-    print("[5/8] Testing Admin Auth, HttpOnly+Secure+SameSite=Strict Cookie, Lockout, CSRF & SQLite persistence...")
+    print("[5/9] Testing Admin Auth, HttpOnly+Secure+SameSite=Strict Cookie, Lockout, CSRF & SQLite persistence...")
     # Unauthenticated state request blocked (direct TLS loopback, no proxy headers)
     st, hdrs, _ = send_http(server_mod, srv, "GET", "/api/v1/state", peer_ip="127.0.0.1", is_tls=True)
     assert st == 401
@@ -809,7 +862,7 @@ def test_admin_auth_cookie_csrf_and_persistence(server_mod, srv):
 
 
 def test_static_sibling_prefix_traversal_and_error_headers(server_mod, srv):
-    print("[6/8] Testing sibling-prefix directory traversal (/../static_secret) & send_error security headers...")
+    print("[6/9] Testing sibling-prefix directory traversal (/../static_secret) & send_error security headers...")
     fake_static = TMP_DIR / "static"
     fake_sibling = TMP_DIR / "static_secret"
     fake_static.mkdir(parents=True, exist_ok=True)
@@ -846,11 +899,36 @@ def test_static_sibling_prefix_traversal_and_error_headers(server_mod, srv):
     print("   OK")
 
 
+def assert_no_unsafe_dom_sinks(js_txt: str, html_txt: str):
+    clean_js = strip_comments(js_txt, "js")
+    for pat, label in (
+        (r"\binnerHTML\b", "innerHTML"),
+        (r"\bouterHTML\b", "outerHTML"),
+        (r"\binsertAdjacentHTML\b", "insertAdjacentHTML"),
+        (r"\bdocument\.write(?:ln)?\b", "document.write"),
+        (r"\beval\s*\(", "eval()"),
+        (r"\bnew\s+Function\b", "new Function"),
+    ):
+        assert not re.search(pat, clean_js), f"Unsafe DOM/JS sink '{label}' found in app.js"
+
+    clean_html = strip_comments(html_txt, "html")
+    assert not re.search(r"\bon[a-z]+\s*=", clean_html, re.I), "Inline HTML event handler attribute found in index.html"
+
+
 def test_frontend_self_contained_gold_theme_and_dom_parity():
-    print("[7/8] Auditing frontend (comment-stripped URL scan incl. fetch/XHR/WS, gold CSS vars & DOM parity)...")
+    print("[7/9] Auditing frontend (pure DOM APIs, comment-stripped URL scan, gold CSS vars & DOM parity)...")
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     css = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
     js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    # Self-test unsafe DOM sink detector
+    caught_sink = False
+    try:
+        assert_no_unsafe_dom_sinks("stage.innerHTML = '<div>x</div>';", "<html></html>")
+    except AssertionError:
+        caught_sink = True
+    assert caught_sink, "Unsafe DOM sink detector failed to catch innerHTML"
+    assert_no_unsafe_dom_sinks(js, html)
 
     # Self-test comment stripping & external fetch/XHR/WS detection
     assert_no_external_urls(
@@ -891,7 +969,7 @@ def test_frontend_self_contained_gold_theme_and_dom_parity():
 
 
 def test_systemd_units_and_gitignore():
-    print("[8/8] Checking systemd hardening units (incl. UMask=0077) & .gitignore secret exclusions...")
+    print("[8/9] Checking systemd hardening units (incl. UMask=0077) & .gitignore secret exclusions...")
     agent_svc = (PROJECT_DIR / "agent" / "vps-monitor-agent.service").read_text(encoding="utf-8")
     assert "User=monitor" in agent_svc and "ReadOnlyPaths=/" in agent_svc and "CapabilityBoundingSet=" in agent_svc
     assert "UMask=0077" in agent_svc, "agent service unit missing UMask=0077"
@@ -903,6 +981,182 @@ def test_systemd_units_and_gitignore():
     gi_lines = [ln.strip() for ln in (PROJECT_DIR / ".gitignore").read_text(encoding="utf-8").splitlines()]
     for pat in (".env", "*.db", "*.key", "*.crt", "*.pem", "data/", "bin/", "token", "*.token"):
         assert pat in gi_lines, f"Missing pattern '{pat}' in vps-monitor/.gitignore"
+    print("   OK")
+
+
+def generate_ephemeral_self_signed_cert(cert_path: Path, key_path: Path, ip_san: str = "127.0.0.1"):
+    """Generate ephemeral runtime-only self-signed TLS cert in TMP_DIR (never hardcoded or committed)."""
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, ip_san)])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(ip_san))]),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        key_path.write_bytes(
+            key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        return
+    except ImportError:
+        pass
+
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        raise AssertionError("Neither Python cryptography nor openssl CLI is available for real TLS test")
+    subprocess.run(
+        [
+            openssl_bin, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-keyout", str(key_path), "-out", str(cert_path),
+            "-subj", f"/CN={ip_san}",
+            "-addext", f"subjectAltName=IP:{ip_san}",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def test_real_tls_handshake_and_https_transport(server_mod, base_env):
+    print("[9/9] Testing real TCP + TLS 1.2+ handshake, Agent push, untrusted CA refusal & plaintext HTTP rejection...")
+    agent_mod = load_module("vps_mon_agent_tls", AGENT_PATH)
+    srv_cert = TMP_DIR / "live_server.crt"
+    srv_key = TMP_DIR / "live_server.key"
+    other_ca_cert = TMP_DIR / "other_ca.crt"
+    other_ca_key = TMP_DIR / "other_ca.key"
+
+    generate_ephemeral_self_signed_cert(srv_cert, srv_key, "127.0.0.1")
+    generate_ephemeral_self_signed_cert(other_ca_cert, other_ca_key, "127.0.0.1")
+
+    cfg = server_mod.load_server_config({
+        **base_env,
+        "BIND_HOST": "127.0.0.1",
+        "BIND_PORT": "8443",
+        "TLS_CERT_FILE": str(srv_cert),
+        "TLS_KEY_FILE": str(srv_key),
+        "TRUST_LOCAL_TLS_PROXY": "0",
+        "ADMIN_ALLOWED_IPS": "",
+    })
+    server_mod.validate_server_config(cfg)
+
+    store = server_mod.MonitorStore(TMP_DIR / "real_tls.db")
+    httpd = server_mod.MonitorHTTPServer(("127.0.0.1", 0), server_mod.MonitorHandler, cfg, store)
+    port = httpd.server_address[1]
+
+    tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    httpd.socket = tls_ctx.wrap_socket(httpd.socket, server_side=True)
+
+    srv_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    srv_thread.start()
+    try:
+        ingest_url = f"https://127.0.0.1:{port}/api/v1/ingest"
+        token = base_env["AGENT_TOKEN"]
+        sample = {
+            "node_id": "tls-live-01",
+            "hostname": "tls-verified",
+            "uptime_sec": 1234,
+            "interval_sec": 30,
+            "cpu_pct": 18.4,
+            "mem_total_bytes": 1024 ** 3,
+            "mem_used_bytes": 256 * 1024 ** 2,
+            "mem_pct": 25.0,
+            "disk_total_bytes": 10 * 1024 ** 3,
+            "disk_used_bytes": 2 * 1024 ** 3,
+            "disk_pct": 20.0,
+            "rx_bps": 4096.0,
+            "tx_bps": 2048.0,
+            "ifaces": ["eth0"],
+        }
+
+        # 1. Real Agent TLS 1.2+ push with trusted CA cert -> 204 No Content
+        agent_tls_ctx = agent_mod.validate_runtime({
+            "server_url": ingest_url,
+            "token": token,
+            "ca_cert_file": str(srv_cert),
+        })
+        st = agent_mod.push_metrics(ingest_url, token, agent_tls_ctx, sample)
+        assert st == 204, f"Expected real TLS ingest status 204, got {st}"
+        assert store.latest_metrics["tls-live-01"]["hostname"] == "tls-verified"
+
+        # 2. Real Agent push against untrusted CA MUST fail TLS certificate verification
+        untrusted_ctx = agent_mod.validate_runtime({
+            "server_url": ingest_url,
+            "token": token,
+            "ca_cert_file": str(other_ca_cert),
+        })
+        cert_rejected = False
+        try:
+            agent_mod.push_metrics(ingest_url, token, untrusted_ctx, sample)
+        except (ssl.SSLError, urllib.error.URLError):
+            cert_rejected = True
+        assert cert_rejected, "Agent MUST reject untrusted server certificate during real TLS handshake!"
+
+        # 3. Real HTTPS management GET / from 127.0.0.1 -> 200 HTML + strict security headers
+        with urllib.request.urlopen(f"https://127.0.0.1:{port}/", timeout=5, context=agent_tls_ctx) as resp:
+            assert resp.status == 200
+            html_body = resp.read()
+            assert b"<!DOCTYPE html>" in html_body
+            hdrs_lower = {k.lower(): v for k, v in resp.headers.items()}
+            assert_strict_security_headers(server_mod, hdrs_lower)
+
+        # 4. Real HTTPS loopback request carrying proxy header MUST be rejected with 403 empty body (default mode)
+        req_proxy = urllib.request.Request(
+            f"https://127.0.0.1:{port}/",
+            headers={"X-Forwarded-For": "127.0.0.1"},
+        )
+        proxy_blocked = False
+        try:
+            with urllib.request.urlopen(req_proxy, timeout=5, context=agent_tls_ctx):
+                pass
+        except urllib.error.HTTPError as he:
+            proxy_blocked = (he.code == 403 and he.read() == b"")
+        assert proxy_blocked, "Real HTTPS loopback request with X-Forwarded-For must return 403 empty body!"
+
+        # 5. Real plaintext HTTP probe to TLS port MUST be rejected (never returns 200 or HTML)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        plaintext_rejected = False
+        try:
+            conn.request("GET", "/", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            plaintext_rejected = (resp.status != 200 and b"<!DOCTYPE html>" not in raw)
+        except (http.client.HTTPException, OSError, ssl.SSLError):
+            plaintext_rejected = True
+        finally:
+            conn.close()
+        assert plaintext_rejected, "Plaintext HTTP request against real TLS port MUST be rejected!"
+
+        # 6. Verify server remains healthy after plaintext probe
+        st2 = agent_mod.push_metrics(ingest_url, token, agent_tls_ctx, sample)
+        assert st2 == 204
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv_thread.join(timeout=5)
+        assert not srv_thread.is_alive(), "Real TLS test server thread did not exit cleanly"
     print("   OK")
 
 
@@ -931,6 +1185,7 @@ def main():
         test_static_sibling_prefix_traversal_and_error_headers(server_mod, srv)
         test_frontend_self_contained_gold_theme_and_dom_parity()
         test_systemd_units_and_gitignore()
+        test_real_tls_handshake_and_https_transport(server_mod, base_env)
         print("ALL_VPS_MONITOR_SECURITY_TESTS_PASSED")
     finally:
         strict_cleanup(TMP_DIR)

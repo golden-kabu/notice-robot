@@ -60,26 +60,27 @@ systemctl enable --now vps-monitor-server.service
 systemctl status vps-monitor-server.service --no-pager
 ```
 
-### 管理面板访问方式（保守默认，绝不默认向 `0.0.0.0/0` 开放管理面）
+### 管理面板访问方式（推荐最佳安全方案：SSH 隧道 + 防火墙仅放行 Agent IP）
 
-1. **方式 A（推荐默认）：通过 SSH 隧道本地访问**
-   - 保持 `ADMIN_ALLOWED_IPS=` 留空（仅放行 `127.0.0.1` / `::1`），防火墙仅需按需放行被监控 VPS Agent 访问 `8443/tcp`（不影响现有 `8080`）。
-   - 在本机终端建立加密隧道：
+1. **方式 A（推荐默认）：SSH 隧道本地访问 + 防火墙仅对被监控 VPS 放行 `8443/tcp`**
+   - 保持 `ADMIN_ALLOWED_IPS=` 留空（管理面仅放行 `127.0.0.1` / `::1`）且 `TRUST_LOCAL_TLS_PROXY=0`。
+   - 在 Nuyek 防火墙 / 云安全组中，对 `8443/tcp` **仅放行各被监控 VPS（Agent）的公网 IP**（绝不对 `0.0.0.0/0` 开放，也不改动现有 `8080`/`8081` 规则），使 `8443` 对公网扫描器完全不可见。
+   - 在本机终端建立 SSH 加密隧道：
      ```bash
      ssh -N -L 8443:127.0.0.1:8443 <SSH_USER>@<SERVER_PUBLIC_IP>
      ```
    - 本地浏览器访问 `https://127.0.0.1:8443` 即可管理。
 
-2. **方式 B（固定公网管理 IP）：`ADMIN_ALLOWED_IPS` + 防火墙双层收口**
+2. **方式 B（确需固定公网 IP 直连）：`ADMIN_ALLOWED_IPS` + 防火墙双层收口**
    - 在 `/etc/vps-monitor/server.env` 中显式填写精确单 IP（支持逗号分隔 IPv4/IPv6，不接受 CIDR、通配符或 `0.0.0.0`）：
      ```env
      ADMIN_ALLOWED_IPS=127.0.0.1,::1,<ADMIN_PUBLIC_IP>
      ```
    - 同时在服务器防火墙 / 云安全组中**仅放行 `<ADMIN_PUBLIC_IP>` 与各被监控 Agent IP 访问 `8443/tcp`**，不得默认向 `0.0.0.0/0` 放开管理面，也不得为消除证书提示降级为 HTTP。
 
-3. **后续购买域名并启用 HTTPS 反代时的安全要求**
-   - 绑定域名（如 `https://monitor.example.com`）后，**依然必须保留管理面 `ADMIN_ALLOWED_IPS` 白名单或 VPN / SSH 隧道访问**。
-   - 反代到本服务后端时，优先直接走后端 TLS（`https://127.0.0.1:8443`），或仅在同机回环且明确配置 `BIND_HOST=127.0.0.1` + `TRUST_LOCAL_TLS_PROXY=1` 时使用反代头（此时服务端仅信任来自本机回环的代理，且按从右向左解析首个非回环客户端 IP 进行白名单判断）；**绝不让 `server.py` 接受来自公网的明文后端请求**。
+3. **后续购买域名并启用正式 HTTPS 证书的推荐路径**
+   - **优先方案（零反代、最简攻击面）**：使用 `certbot` / `acme.sh` 签发域名证书后直接配置到 `/etc/vps-monitor/server.crt` 与 `server.key`（继续保持 `TRUST_LOCAL_TLS_PROXY=0` 与 SSH 隧道 / VPN 管理访问）。
+   - **同机共享 `443` 反代方案（Caddy / Nginx）**：绑定域名后**依然必须保留管理面 `ADMIN_ALLOWED_IPS` 白名单或 VPN / SSH 隧道**；反代后端优先走 TLS（`https://127.0.0.1:8443`，保持 `TLS_CERT_FILE`/`TLS_KEY_FILE` 开启并配置 `TRUST_LOCAL_TLS_PROXY=1` + 精确 `ADMIN_ALLOWED_IPS`），此时服务端仅信任来自本机回环的代理且按从右向左解析首个非回环客户端 IP 进行白名单校验；**绝不让 `server.py` 接受来自公网的明文后端请求**。
 
 ---
 
