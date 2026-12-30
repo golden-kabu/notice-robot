@@ -13,11 +13,13 @@ Architecture guarantees:
 """
 
 import calendar
+import contextlib
 import datetime
 import getpass
 import hashlib
 import hmac
 import http.cookies
+import ipaddress
 import json
 import mimetypes
 import os
@@ -45,6 +47,16 @@ MAX_ADMIN_BODY_BYTES = 32 * 1024
 NODE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 CSS_COLOR_RE = re.compile(r"^(#[0-9a-fA-F]{3,8}|rgba?\([0-9., %\s]+\))$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
+PROXY_HEADER_NAMES = (
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "Forwarded",
+    "X-Forwarded-Proto",
+    "X-Forwarded-Host",
+    "Via",
+)
 
 SECURITY_CSP = (
     "default-src 'none'; "
@@ -78,6 +90,51 @@ ALLOWED_THEME_VARS = set(DEFAULT_THEME["vars"].keys())
 
 def safe_compare(a: str, b: str) -> bool:
     return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
+def normalize_exact_ip(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text or "/" in text or "*" in text or "%" in text:
+        raise ValueError(f"Invalid exact IP address: {raw!r}")
+    addr = ipaddress.ip_address(text)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def parse_admin_allowed_ips(raw: str) -> frozenset[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return LOOPBACK_IPS
+    allowed: set[str] = set()
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            raise ValueError("ADMIN_ALLOWED_IPS contains an empty entry")
+        norm = normalize_exact_ip(item)
+        if ipaddress.ip_address(norm).is_unspecified:
+            raise ValueError(f"ADMIN_ALLOWED_IPS cannot include unspecified address: {item!r}")
+        allowed.add(norm)
+    return frozenset(allowed)
+
+
+def _is_path_within(target: Path, root: Path) -> bool:
+    resolved_target = target.resolve()
+    resolved_root = root.resolve()
+    if hasattr(resolved_target, "is_relative_to"):
+        return resolved_target.is_relative_to(resolved_root)
+    try:
+        return os.path.commonpath([str(resolved_root), str(resolved_target)]) == str(resolved_root)
+    except ValueError:
+        return False
+
+
+def ensure_non_root():
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        sys.stderr.write(
+            "FATAL: VPS Monitor Server must NOT run as root (UID 0). Use a dedicated non-root user.\n"
+        )
+        sys.exit(1)
 
 
 def hash_password(password: str, iterations: int = 200_000) -> str:
@@ -142,14 +199,17 @@ def load_server_config(env_override: Optional[dict[str, str]] = None) -> dict:
         return default
 
     raw_tokens = [t.strip() for t in get_val("AGENT_TOKEN", "").split(",") if t.strip()]
+    raw_port = get_val("BIND_PORT", "8443")
     try:
-        port = int(get_val("BIND_PORT", "8443"))
+        port = int(raw_port)
     except ValueError:
-        port = 8443
+        port = -1
     try:
         offline_sec = max(60, min(3600, int(get_val("OFFLINE_THRESHOLD_SEC", "120"))))
     except ValueError:
         offline_sec = 120
+
+    raw_allowed_ips = get_val("ADMIN_ALLOWED_IPS", "")
 
     return {
         "bind_host": get_val("BIND_HOST", "0.0.0.0"),
@@ -157,6 +217,8 @@ def load_server_config(env_override: Optional[dict[str, str]] = None) -> dict:
         "tls_cert_file": get_val("TLS_CERT_FILE", ""),
         "tls_key_file": get_val("TLS_KEY_FILE", ""),
         "trust_local_tls_proxy": get_val("TRUST_LOCAL_TLS_PROXY", "0") == "1",
+        "admin_allowed_ips_raw": raw_allowed_ips,
+        "admin_allowed_ips": LOOPBACK_IPS if not raw_allowed_ips else None,
         "data_dir": Path(get_val("DATA_DIR", str(BASE_DIR.parent / "data"))),
         "admin_username": get_val("ADMIN_USERNAME", "admin") or "admin",
         "admin_password_hash": get_val("ADMIN_PASSWORD_HASH", ""),
@@ -166,6 +228,11 @@ def load_server_config(env_override: Optional[dict[str, str]] = None) -> dict:
 
 
 def validate_server_config(cfg: dict):
+    if cfg["bind_port"] == 8080:
+        raise ValueError("BIND_PORT=8080 is reserved for existing service and cannot be used")
+    if not (1 <= cfg["bind_port"] <= 65535):
+        raise ValueError("BIND_PORT must be a valid TCP port between 1 and 65535")
+    cfg["admin_allowed_ips"] = parse_admin_allowed_ips(cfg.get("admin_allowed_ips_raw", ""))
     if not cfg["agent_tokens"] or any(len(t) < 32 for t in cfg["agent_tokens"]):
         raise ValueError("AGENT_TOKEN must be set and every token must be at least 32 characters")
     p_hash = cfg["admin_password_hash"]
@@ -268,15 +335,20 @@ class MonitorStore:
         self.latest_metrics: dict[str, dict] = {}
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _db(self):
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self):
-        with self._lock, self._connect() as conn:
+        with self._lock, self._db() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS nodes_meta (
@@ -392,7 +464,7 @@ class MonitorStore:
                 "received_ts": ts,
             }
 
-            with self._connect() as conn:
+            with self._db() as conn:
                 row = conn.execute(
                     "SELECT billing_reset_day FROM nodes_meta WHERE node_id = ?", (node_id,)
                 ).fetchone()
@@ -458,7 +530,7 @@ class MonitorStore:
         except (TypeError, ValueError):
             raise ValueError("计费重置日必须为 1-28 之间的整数")
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._db() as conn:
             exists = conn.execute("SELECT node_id FROM nodes_meta WHERE node_id = ?", (node_id,)).fetchone()
             if not exists:
                 raise KeyError("节点不存在")
@@ -491,7 +563,7 @@ class MonitorStore:
     def delete_node(self, node_id: str) -> bool:
         if not NODE_ID_RE.fullmatch(node_id):
             return False
-        with self._lock, self._connect() as conn:
+        with self._lock, self._db() as conn:
             self.latest_metrics.pop(node_id, None)
             conn.execute("DELETE FROM traffic_monthly WHERE node_id = ?", (node_id,))
             conn.execute("DELETE FROM traffic_cycle WHERE node_id = ?", (node_id,))
@@ -499,7 +571,7 @@ class MonitorStore:
             return cur.rowcount > 0
 
     def get_theme(self) -> dict:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._db() as conn:
             row = conn.execute("SELECT value FROM panel_config WHERE key = 'theme'").fetchone()
             if not row:
                 return {"preset": DEFAULT_THEME["preset"], "vars": dict(DEFAULT_THEME["vars"])}
@@ -535,7 +607,7 @@ class MonitorStore:
             clean_vars[k] = val
 
         theme_obj = {"preset": preset, "vars": clean_vars}
-        with self._lock, self._connect() as conn:
+        with self._lock, self._db() as conn:
             conn.execute(
                 """
                 INSERT INTO panel_config (key, value) VALUES ('theme', ?)
@@ -551,78 +623,80 @@ class MonitorStore:
         ym = now_dt.strftime("%Y-%m")
         today = now_dt.date()
 
-        with self._lock, self._connect() as conn:
-            meta_rows = conn.execute("SELECT * FROM nodes_meta ORDER BY first_seen_ts ASC, node_id ASC").fetchall()
-            monthly_map = {
-                r["node_id"]: (int(r["rx_bytes"]), int(r["tx_bytes"]))
-                for r in conn.execute("SELECT node_id, rx_bytes, tx_bytes FROM traffic_monthly WHERE ym = ?", (ym,)).fetchall()
-            }
+        with self._lock:
+            with self._db() as conn:
+                meta_rows = conn.execute("SELECT * FROM nodes_meta ORDER BY first_seen_ts ASC, node_id ASC").fetchall()
+                monthly_map = {
+                    r["node_id"]: (int(r["rx_bytes"]), int(r["tx_bytes"]))
+                    for r in conn.execute("SELECT node_id, rx_bytes, tx_bytes FROM traffic_monthly WHERE ym = ?", (ym,)).fetchall()
+                }
 
-            nodes = []
-            for row in meta_rows:
-                m = dict(row)
-                nid = m["node_id"]
-                live = self.latest_metrics.get(nid)
-                last_seen = int(live["received_ts"]) if live else int(m["last_seen_ts"] or 0)
-                age_sec = max(0, int(ts) - last_seen) if last_seen > 0 else None
-                online = (live is not None) and (age_sec is not None) and (age_sec <= offline_threshold_sec)
+                nodes = []
+                for row in meta_rows:
+                    m = dict(row)
+                    nid = m["node_id"]
+                    live = self.latest_metrics.get(nid)
+                    last_seen = int(live["received_ts"]) if live else int(m["last_seen_ts"] or 0)
+                    age_sec = max(0, int(ts) - last_seen) if last_seen > 0 else None
+                    online = (live is not None) and (age_sec is not None) and (age_sec <= offline_threshold_sec)
 
-                m_rx, m_tx = monthly_map.get(nid, (0, 0))
-                cycle_start = compute_cycle_start(today, m["billing_reset_day"])
-                c_row = conn.execute(
-                    "SELECT rx_bytes, tx_bytes FROM traffic_cycle WHERE node_id = ? AND cycle_start = ?",
-                    (nid, cycle_start),
-                ).fetchone()
-                c_rx = int(c_row["rx_bytes"]) if c_row else 0
-                c_tx = int(c_row["tx_bytes"]) if c_row else 0
+                    m_rx, m_tx = monthly_map.get(nid, (0, 0))
+                    cycle_start = compute_cycle_start(today, m["billing_reset_day"])
+                    c_row = conn.execute(
+                        "SELECT rx_bytes, tx_bytes FROM traffic_cycle WHERE node_id = ? AND cycle_start = ?",
+                        (nid, cycle_start),
+                    ).fetchone()
+                    c_rx = int(c_row["rx_bytes"]) if c_row else 0
+                    c_tx = int(c_row["tx_bytes"]) if c_row else 0
 
-                quota_gb = float(m["monthly_quota_gb"] or 0.0)
-                quota_bytes = int(quota_gb * (1024 ** 3)) if quota_gb > 0 else 0
-                cycle_total = c_rx + c_tx
-                quota_remaining = max(0, quota_bytes - cycle_total) if quota_bytes > 0 else None
-                quota_used_pct = round(min(100.0, (cycle_total / quota_bytes) * 100.0), 1) if quota_bytes > 0 else None
+                    quota_gb = float(m["monthly_quota_gb"] or 0.0)
+                    quota_bytes = int(quota_gb * (1024 ** 3)) if quota_gb > 0 else 0
+                    cycle_total = c_rx + c_tx
+                    quota_remaining = max(0, quota_bytes - cycle_total) if quota_bytes > 0 else None
+                    quota_used_pct = round(min(100.0, (cycle_total / quota_bytes) * 100.0), 1) if quota_bytes > 0 else None
 
-                nodes.append(
-                    {
-                        "node_id": nid,
-                        "hostname": live["hostname"] if live else m["hostname"],
-                        "display_name": m["display_name"],
-                        "online": online,
-                        "last_seen_ts": last_seen,
-                        "age_sec": age_sec,
-                        "uptime_sec": live["uptime_sec"] if (live and online) else 0,
-                        "cpu_pct": live["cpu_pct"] if (live and online) else 0.0,
-                        "mem_total_bytes": live["mem_total_bytes"] if live else 0,
-                        "mem_used_bytes": live["mem_used_bytes"] if (live and online) else 0,
-                        "mem_pct": live["mem_pct"] if (live and online) else 0.0,
-                        "disk_total_bytes": live["disk_total_bytes"] if live else 0,
-                        "disk_used_bytes": live["disk_used_bytes"] if (live and online) else 0,
-                        "disk_pct": live["disk_pct"] if (live and online) else 0.0,
-                        "rx_bps": live["rx_bps"] if (live and online) else 0.0,
-                        "tx_bps": live["tx_bps"] if (live and online) else 0.0,
-                        "ifaces": live["ifaces"] if live else [],
-                        "monthly_ym": ym,
-                        "monthly_rx_bytes": m_rx,
-                        "monthly_tx_bytes": m_tx,
-                        "cycle_start": cycle_start,
-                        "cycle_rx_bytes": c_rx,
-                        "cycle_tx_bytes": c_tx,
-                        "monthly_quota_gb": quota_gb,
-                        "billing_reset_day": int(m["billing_reset_day"] or 1),
-                        "quota_remaining_bytes": quota_remaining,
-                        "quota_used_pct": quota_used_pct,
-                        "expire_date": m["expire_date"],
-                        "website_url": m["website_url"],
-                        "memo_uid": m["memo_uid"],
-                        "notes": m["notes"],
-                    }
-                )
+                    nodes.append(
+                        {
+                            "node_id": nid,
+                            "hostname": live["hostname"] if live else m["hostname"],
+                            "display_name": m["display_name"],
+                            "online": online,
+                            "last_seen_ts": last_seen,
+                            "age_sec": age_sec,
+                            "uptime_sec": live["uptime_sec"] if (live and online) else 0,
+                            "cpu_pct": live["cpu_pct"] if (live and online) else 0.0,
+                            "mem_total_bytes": live["mem_total_bytes"] if live else 0,
+                            "mem_used_bytes": live["mem_used_bytes"] if (live and online) else 0,
+                            "mem_pct": live["mem_pct"] if (live and online) else 0.0,
+                            "disk_total_bytes": live["disk_total_bytes"] if live else 0,
+                            "disk_used_bytes": live["disk_used_bytes"] if (live and online) else 0,
+                            "disk_pct": live["disk_pct"] if (live and online) else 0.0,
+                            "rx_bps": live["rx_bps"] if (live and online) else 0.0,
+                            "tx_bps": live["tx_bps"] if (live and online) else 0.0,
+                            "ifaces": live["ifaces"] if live else [],
+                            "monthly_ym": ym,
+                            "monthly_rx_bytes": m_rx,
+                            "monthly_tx_bytes": m_tx,
+                            "cycle_start": cycle_start,
+                            "cycle_rx_bytes": c_rx,
+                            "cycle_tx_bytes": c_tx,
+                            "monthly_quota_gb": quota_gb,
+                            "billing_reset_day": int(m["billing_reset_day"] or 1),
+                            "quota_remaining_bytes": quota_remaining,
+                            "quota_used_pct": quota_used_pct,
+                            "expire_date": m["expire_date"],
+                            "website_url": m["website_url"],
+                            "memo_uid": m["memo_uid"],
+                            "notes": m["notes"],
+                        }
+                    )
 
+            theme = self.get_theme()
             return {
                 "ok": True,
                 "server_time_utc": now_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
                 "nodes": nodes,
-                "theme": self.get_theme(),
+                "theme": theme,
             }
 
 
@@ -640,6 +714,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
 
 class MonitorHandler(BaseHTTPRequestHandler):
     server_version = "VPSMonitor/1.0"
+    timeout = 15
 
     def log_message(self, fmt: str, *args):
         if args and any(p in str(args[0]) for p in ("/api/v1/ingest", "/api/v1/state")):
@@ -647,22 +722,95 @@ class MonitorHandler(BaseHTTPRequestHandler):
         sys.stdout.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
 
     def _peer_ip(self) -> str:
-        return self.client_address[0] if self.client_address else "unknown"
+        return self.client_address[0] if self.client_address else ""
 
-    def _client_ip(self) -> str:
-        peer = self._peer_ip()
-        if peer in ("127.0.0.1", "::1") and self.server.cfg["trust_local_tls_proxy"]:
-            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-            if xff:
-                return xff
+    def _normalized_peer_ip(self) -> Optional[str]:
+        raw = self._peer_ip()
+        try:
+            return normalize_exact_ip(raw)
+        except ValueError:
+            return None
+
+    def _has_any_proxy_header(self) -> bool:
+        return any(self.headers.get(name) is not None for name in PROXY_HEADER_NAMES)
+
+    def _resolve_admin_client_ip(self) -> Optional[str]:
+        peer = self._normalized_peer_ip()
+        if not peer:
+            return None
+
+        trust_proxy = bool(self.server.cfg.get("trust_local_tls_proxy"))
+        if peer in LOOPBACK_IPS:
+            if not trust_proxy:
+                # Reject loopback peer carrying proxy headers to prevent same-host reverse-proxy bypass.
+                if self._has_any_proxy_header():
+                    return None
+                return peer
+
+            # Trusted local reverse-proxy mode: resolve client IP right-to-left skipping trusted loopback hops.
+            xff_headers = self.headers.get_all("X-Forwarded-For") or []
+            if xff_headers:
+                parts = [p.strip() for hdr in xff_headers for p in hdr.split(",")]
+                if not parts or any(p == "" for p in parts):
+                    return None
+                last_trusted: Optional[str] = None
+                for raw_hop in reversed(parts):
+                    try:
+                        hop = normalize_exact_ip(raw_hop)
+                    except ValueError:
+                        return None
+                    if hop in LOOPBACK_IPS:
+                        last_trusted = hop
+                        continue
+                    return hop
+                return last_trusted
+
+            xri_headers = self.headers.get_all("X-Real-IP") or []
+            if xri_headers:
+                if len(xri_headers) != 1:
+                    return None
+                try:
+                    return normalize_exact_ip(xri_headers[0])
+                except ValueError:
+                    return None
+
+            # Fail closed if other proxy headers exist without X-Forwarded-For / X-Real-IP.
+            if self._has_any_proxy_header():
+                return None
+            return peer
+
+        # Non-loopback peer: never trust proxy headers from remote clients.
         return peer
 
+    def _enforce_admin_whitelist(self) -> Optional[str]:
+        allowed = self.server.cfg.get("admin_allowed_ips")
+        if allowed is None:
+            try:
+                allowed = parse_admin_allowed_ips(self.server.cfg.get("admin_allowed_ips_raw", ""))
+            except ValueError:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return None
+        client_ip = self._resolve_admin_client_ip()
+        if not client_ip or client_ip not in allowed:
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return None
+        return client_ip
+
     def _is_secure_request(self) -> bool:
-        if isinstance(getattr(self, "connection", None), ssl.SSLSocket):
-            return True
-        peer = self._peer_ip()
-        if peer in ("127.0.0.1", "::1") and self.server.cfg["trust_local_tls_proxy"]:
-            return (self.headers.get("X-Forwarded-Proto") or "").lower().strip() == "https"
+        conn = getattr(self, "connection", None)
+        if isinstance(conn, ssl.SSLSocket):
+            return conn.cipher() is not None
+        has_tls = bool(self.server.cfg.get("tls_cert_file")) and bool(self.server.cfg.get("tls_key_file"))
+        if has_tls:
+            return False
+        peer = self._normalized_peer_ip()
+        if (
+            peer in LOOPBACK_IPS
+            and self.server.cfg.get("trust_local_tls_proxy")
+            and self.server.cfg.get("bind_host") in LOOPBACK_IPS
+        ):
+            protos = self.headers.get_all("X-Forwarded-Proto") or []
+            return len(protos) == 1 and protos[0].lower().strip() == "https"
         return False
 
     def _send_security_headers(self):
@@ -672,6 +820,22 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+
+    def send_error(self, code, message=None, explain=None):
+        """Attach identical strict security headers and empty body to all default error responses."""
+        try:
+            shortmsg, _ = self.responses[code]
+        except KeyError:
+            shortmsg = "Error"
+        self.log_error("code %d, message %s", code, message or shortmsg)
+        self.send_response(code, message or shortmsg)
+        self._send_security_headers()
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
 
     def _send_empty(self, status: int):
         """Used exclusively on /api/v1/ingest: transport status code only, zero response body."""
@@ -751,14 +915,19 @@ class MonitorHandler(BaseHTTPRequestHandler):
         return matched
 
     def _serve_static(self, rel_path: str):
+        static_root = STATIC_DIR.resolve()
         if rel_path in ("", "/"):
-            target = STATIC_DIR / "index.html"
+            target = (static_root / "index.html").resolve()
         else:
-            clean = rel_path.lstrip("/")
+            decoded = urllib.parse.unquote(rel_path)
+            if "\x00" in decoded or "\\" in decoded:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            clean = decoded.lstrip("/")
             if clean.startswith("static/"):
                 clean = clean[len("static/") :]
-            target = (STATIC_DIR / clean).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())):
+            target = (static_root / clean).resolve()
+            if not _is_path_within(target, static_root):
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
 
@@ -785,6 +954,8 @@ class MonitorHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._is_secure_request():
             self._send_empty(400)
+            return
+        if not self._enforce_admin_whitelist():
             return
 
         path = urllib.parse.urlparse(self.path).path
@@ -849,11 +1020,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 self._send_empty(500)
             return
 
+        client_ip = self._enforce_admin_whitelist()
+        if not client_ip:
+            return
+
         if path == "/api/v1/login":
             if self._is_cross_site():
                 self._send_json(403, {"ok": False, "error": "拦截跨站登录请求"})
                 return
-            client_ip = self._client_ip()
             locked_rem = self.server.login_guard.check_locked(client_ip)
             if locked_rem > 0:
                 mins = max(1, (locked_rem + 59) // 60)
@@ -904,6 +1078,8 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if not self._is_secure_request():
             self._send_empty(400)
             return
+        if not self._enforce_admin_whitelist():
+            return
 
         sess = self._require_admin_csrf()
         if not sess:
@@ -941,6 +1117,8 @@ class MonitorHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self._is_secure_request():
             self._send_empty(400)
+            return
+        if not self._enforce_admin_whitelist():
             return
 
         sess = self._require_admin_csrf()
@@ -1002,4 +1180,5 @@ if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "--hash-password":
         cli_hash_password()
     else:
+        ensure_non_root()
         run_server()

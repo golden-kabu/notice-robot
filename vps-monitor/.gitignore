@@ -13,6 +13,8 @@ certs/
 *.key
 *.crt
 *.csr
+token
+*.token
 __pycache__/
 *.py[cod]
 bin/
