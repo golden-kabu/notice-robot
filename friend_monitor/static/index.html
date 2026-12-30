@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#060a14" />
+  <title>FriendGuard — 好友代理流量与在线时长监控</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <!-- 登录验证锁屏 (HttpOnly JWT Cookie) -->
+  <div id="login-overlay" class="login-overlay hidden">
+    <div class="login-card glass">
+      <img src="/static/icon.svg" alt="FriendGuard" class="login-logo" />
+      <h1>FriendGuard</h1>
+      <p class="muted">好友代理流量 · 在线时长 · 异常防转借监控面板</p>
+      <form id="login-form">
+        <div class="field">
+          <label for="login-username">管理员账号</label>
+          <input type="text" id="login-username" value="admin" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="login-password">访问密码</label>
+          <input type="password" id="login-password" placeholder="输入管理员密码..." autocomplete="current-password" required />
+        </div>
+        <button type="submit" id="login-submit" class="btn btn-primary btn-block">🔐 安全登录</button>
+      </form>
+      <p id="login-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <!-- 顶部导航栏 -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <img src="/static/icon.svg" alt="logo" class="brand-icon" />
+        <div>
+          <div class="brand-row">
+            <h1 class="brand-title">FriendGuard</h1>
+            <span class="chip chip-accent" id="node-id-badge">DMIT-LAX-ProTiny</span>
+          </div>
+          <div class="brand-sub" id="node-meta-sub">179.253.229.194 · LA ISP (Gemini App / Muse App 专线) · ~32 Mbps</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="status-pill" id="singbox-pill" title="采集端 sing-box 服务状态">
+          <span class="dot" id="singbox-dot"></span>
+          <span id="singbox-text">sing-box 检测中</span>
+        </span>
+        <span class="status-pill" id="hb-pill" title="采集端每分钟心跳状态">
+          <span class="dot" id="hb-dot"></span>
+          <span id="hb-text">等待心跳...</span>
+        </span>
+        <button type="button" id="btn-open-scripts" class="btn btn-outline btn-sm">📜 采集端脚本</button>
+        <button type="button" id="btn-open-settings" class="btn btn-ghost btn-sm" title="节点迁移与安全设置">⚙️</button>
+        <button type="button" id="btn-refresh" class="btn btn-ghost btn-sm" title="立即刷新">🔄</button>
+        <button type="button" id="btn-logout" class="btn btn-ghost btn-sm" title="安全退出">🔒</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-wrap">
+    <!-- 采集端离线 / 首次等待横幅 -->
+    <div id="agent-banner" class="agent-banner hidden">
+      <div class="agent-banner-text" id="agent-banner-text"></div>
+      <button type="button" id="btn-banner-scripts" class="btn btn-sm btn-outline">查看采集端安装命令</button>
+    </div>
+
+    <!-- 顶栏汇总 KPI 条 -->
+    <section class="overview-strip">
+      <div class="ov-card glass">
+        <span class="ov-label">本月双人总流量</span>
+        <strong class="ov-value mono" id="ov-month-total">0 MB</strong>
+        <span class="ov-sub" id="ov-month-quota">总配额 80 GB</span>
+      </div>
+      <div class="ov-card glass">
+        <span class="ov-label">今日合计流量</span>
+        <strong class="ov-value mono" id="ov-today-total">0 MB</strong>
+        <span class="ov-sub" id="ov-live-rate">当前总速率 0.00 Mbps</span>
+      </div>
+      <div class="ov-card glass">
+        <span class="ov-label">当前在线通道</span>
+        <strong class="ov-value mono" id="ov-online-count">0 / 2</strong>
+        <span class="ov-sub" id="ov-total-conns">活跃 TCP 连接 0</span>
+      </div>
+      <div class="ov-card glass">
+        <span class="ov-label">安全与防转借状态</span>
+        <strong class="ov-value" id="ov-security-state">🟢 一切正常</strong>
+        <span class="ov-sub" id="ov-server-time">更新时间 --:--:--</span>
+      </div>
+    </section>
+
+    <!-- 朋友 A & 朋友 B 实时监控主卡片 -->
+    <section id="friends-grid" class="friends-grid"></section>
+
+    <!-- 可视化图表区 -->
+    <section class="charts-grid">
+      <!-- 每日流量柱状图 -->
+      <div class="card glass">
+        <div class="card-head">
+          <div>
+            <h2>📊 每日流量用量趋势</h2>
+            <p class="muted small-sub">增量持久化统计 · 重启/月初归零绝不丢数据</p>
+          </div>
+          <div class="chart-controls">
+            <div class="seg-group" id="traffic-range-seg">
+              <button type="button" class="seg-btn active" data-days="7">近 7 天</button>
+              <button type="button" class="seg-btn" data-days="30">近 30 天</button>
+            </div>
+            <div class="seg-group" id="traffic-filter-seg">
+              <button type="button" class="seg-btn active" data-who="both">双人对比</button>
+              <button type="button" class="seg-btn" data-who="a" id="seg-label-a">朋友 A</button>
+              <button type="button" class="seg-btn" data-who="b" id="seg-label-b">朋友 B</button>
+            </div>
+          </div>
+        </div>
+        <div class="chart-legend" id="traffic-legend"></div>
+        <div id="traffic-chart" class="svg-chart-wrap"></div>
+      </div>
+
+      <!-- 近 7 天每日在线时长趋势图 -->
+      <div class="card glass">
+        <div class="card-head">
+          <div>
+            <h2>⏱️ 近 7 天每日在线时长</h2>
+            <p class="muted small-sub">活跃连接 &gt; 0 或每分钟流量 &gt; 50 KB 计入在线</p>
+          </div>
+          <div class="chart-legend" id="duration-legend"></div>
+        </div>
+        <div id="duration-chart" class="svg-chart-wrap"></div>
+      </div>
+    </section>
+
+    <!-- 异常告警与操作审计时间轴 -->
+    <section class="card glass alerts-section">
+      <div class="card-head">
+        <div>
+          <h2>🛡️ 异常告警与安全管控日志</h2>
+          <p class="muted small-sub">自动记录多 IP 并发转借预警、配额超限、节点心跳超时、人工停用/放行</p>
+        </div>
+        <button type="button" id="btn-clear-alerts" class="btn btn-danger-ghost btn-sm">🧹 清空日志</button>
+      </div>
+      <div id="alerts-list" class="alerts-list"></div>
+    </section>
+  </main>
+
+  <!-- 悬浮图表 Tooltip -->
+  <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+
+  <!-- 弹窗 1: 编辑朋友备注名 / 月流量配额 / 自动停用 -->
+  <div id="friend-modal" class="modal-backdrop hidden">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <h2 id="friend-modal-title">✏️ 修改好友通道配置</h2>
+        <button type="button" class="icon-close" data-close-modal="friend-modal">✕</button>
+      </div>
+      <form id="friend-form">
+        <input type="hidden" id="fr-key" value="" />
+        <div class="field">
+          <label for="fr-name">显示备注名</label>
+          <input type="text" id="fr-name" maxlength="32" required />
+        </div>
+        <div class="field">
+          <label for="fr-quota">每月流量配额 (GB)</label>
+          <input type="number" id="fr-quota" min="0.5" max="10000" step="0.5" required />
+        </div>
+        <div class="field">
+          <label for="fr-notes">通道说明 / 备注</label>
+          <input type="text" id="fr-notes" maxlength="120" placeholder="例如：独立端口 28441 · LA ISP 专线" />
+        </div>
+        <label class="toggle-row">
+          <input type="checkbox" id="fr-auto-block" />
+          <span>达到本月配额 100% 时自动通知采集端临时封停该端口（次月初自动恢复）</span>
+        </label>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="friend-modal">取消</button>
+          <button type="submit" class="btn btn-primary">💾 保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 2: DMIT 采集端一键安装 & 卸载脚本 -->
+  <div id="scripts-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide glass">
+      <div class="modal-head">
+        <div>
+          <h2>📜 采集端一键安装与卸载命令 (Push 模式)</h2>
+          <p class="muted small-sub">纯 bash + curl 每分钟 cron 推送 · 0 常驻内存 · 绝不改动 443 端口与 sing-box 配置</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="scripts-modal">✕</button>
+      </div>
+
+      <div class="token-strip">
+        <div class="token-info">
+          <span class="muted">当前推送地址：</span><code id="scr-push-url">...</code>
+        </div>
+        <div class="token-info">
+          <span class="muted">X-Agent-Token：</span><code id="scr-agent-token">...</code>
+          <button type="button" id="btn-rotate-token" class="btn btn-danger-ghost btn-sm">🔄 轮换密钥</button>
+        </div>
+      </div>
+
+      <div class="script-block">
+        <div class="script-block-head">
+          <strong>① 采集端（DMIT ProTiny）一键安装上报脚本</strong>
+          <button type="button" id="btn-copy-install" class="btn btn-primary btn-sm">📋 复制安装命令</button>
+        </div>
+        <pre id="scr-install-code" class="code-box"></pre>
+      </div>
+
+      <div class="script-block">
+        <div class="script-block-head">
+          <strong>② 采集端一键彻底卸载清理脚本（迁移前置机时零残留）</strong>
+          <button type="button" id="btn-copy-uninstall" class="btn btn-outline btn-sm">📋 复制卸载命令</button>
+        </div>
+        <pre id="scr-uninstall-code" class="code-box"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 3: 节点迁移信息 & 修改管理员密码 -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide glass">
+      <div class="modal-head">
+        <h2>⚙️ 节点信息与后台安全设置</h2>
+        <button type="button" class="icon-close" data-close-modal="settings-modal">✕</button>
+      </div>
+
+      <div class="settings-split">
+        <form id="node-form" class="sub-card">
+          <h3>📡 被监控前置节点（支持平滑迁移）</h3>
+          <div class="field">
+            <label for="cfg-node-id">节点标识名</label>
+            <input type="text" id="cfg-node-id" placeholder="如 DMIT-LAX-ProTiny" required />
+          </div>
+          <div class="field">
+            <label for="cfg-node-ip">节点 IP</label>
+            <input type="text" id="cfg-node-ip" placeholder="如 179.253.229.194" />
+          </div>
+          <div class="field">
+            <label for="cfg-landing">落地专线说明</label>
+            <input type="text" id="cfg-landing" placeholder="LA ISP (Gemini App / Muse App 专线)" />
+          </div>
+          <div class="field">
+            <label for="cfg-ratelimit">单人限速标注</label>
+            <input type="text" id="cfg-ratelimit" placeholder="~32 Mbps" />
+          </div>
+          <div class="field">
+            <label for="cfg-puburl">本面板公网 URL（选填，用于生成安装脚本）</label>
+            <input type="text" id="cfg-puburl" placeholder="留空自动识别当前浏览器地址，如 https://fg.example.com" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">💾 保存节点信息</button>
+        </form>
+
+        <form id="password-form" class="sub-card">
+          <h3>🔐 修改管理员账号密码</h3>
+          <p class="muted small-sub" style="margin-bottom:10px;">采用 PBKDF2-HMAC-SHA256 强哈希存储，改密后其他已登录设备将自动下线。</p>
+          <div class="field">
+            <label for="pwd-username">管理员用户名</label>
+            <input type="text" id="pwd-username" required />
+          </div>
+          <div class="field">
+            <label for="pwd-old">当前旧密码</label>
+            <input type="password" id="pwd-old" autocomplete="current-password" required />
+          </div>
+          <div class="field">
+            <label for="pwd-new">新密码（至少 6 位）</label>
+            <input type="password" id="pwd-new" minlength="6" autocomplete="new-password" required />
+          </div>
+          <button type="submit" class="btn btn-outline btn-sm">🔑 更新管理员密码</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 容器 -->
+  <div id="toast-box" class="toast-box"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
