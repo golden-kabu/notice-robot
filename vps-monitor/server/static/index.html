@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <title>VPS Monitor · 极简只读监控面板</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="metallic-backdrop" aria-hidden="true"></div>
+
+  <!-- 管理员认证视图 -->
+  <section id="login-view" class="login-shell hidden">
+    <div class="login-card metal-card">
+      <div class="brand-emblem" aria-hidden="true">
+        <svg viewBox="0 0 48 48" width="44" height="44">
+          <defs>
+            <linearGradient id="goldEmblem" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8a6d1f" />
+              <stop offset="25%" stop-color="#f7e08a" />
+              <stop offset="50%" stop-color="#c9a227" />
+              <stop offset="75%" stop-color="#fff3b0" />
+              <stop offset="100%" stop-color="#8a6d1f" />
+            </linearGradient>
+          </defs>
+          <path d="M24 4 L40 11 V24 C40 34 33 41 24 44 C15 41 8 34 8 24 V11 Z" fill="rgba(201,162,39,0.14)" stroke="url(#goldEmblem)" stroke-width="2.5" stroke-linejoin="round" />
+          <path d="M15 25 H19 L22 17 L26 31 L29 25 H33" fill="none" stroke="url(#goldEmblem)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
+      <h1 class="metal-text">VPS MONITOR</h1>
+      <p class="login-sub">只读推送架构 · 零入站端口 · HTTPS 加密认证</p>
+      <form id="login-form" autocomplete="on">
+        <div class="field">
+          <label for="login-username">管理员账号</label>
+          <input id="login-username" type="text" value="admin" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="login-password">访问密码</label>
+          <input id="login-password" type="password" placeholder="输入管理员强密码" autocomplete="current-password" required />
+        </div>
+        <button id="login-submit" type="submit" class="btn btn-gold btn-block">安全登录</button>
+      </form>
+      <p id="login-error" class="form-error hidden"></p>
+    </div>
+  </section>
+
+  <!-- 主监控面板 -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="container topbar-row">
+        <div class="brand-block">
+          <svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true">
+            <defs>
+              <linearGradient id="goldTop" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#8a6d1f" />
+                <stop offset="30%" stop-color="#f7e08a" />
+                <stop offset="60%" stop-color="#c9a227" />
+                <stop offset="85%" stop-color="#fff3b0" />
+                <stop offset="100%" stop-color="#8a6d1f" />
+              </linearGradient>
+            </defs>
+            <path d="M18 3 L30 8.5 V18 C30 25.5 24.8 30.8 18 33 C11.2 30.8 6 25.5 6 18 V8.5 Z" fill="rgba(201,162,39,0.12)" stroke="url(#goldTop)" stroke-width="2" />
+            <path d="M11 19 H14 L16.5 13 L19.5 23.5 L21.5 19 H25" fill="none" stroke="url(#goldTop)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <div>
+            <div class="brand-title-row">
+              <h1 class="brand-title metal-text">VPS MONITOR</h1>
+              <span id="summary-pill" class="pill">0 / 0 在线</span>
+            </div>
+            <p class="brand-note">单向 HTTPS 推送 · 零入站端口 · Agent 仅只读读取 /proc 与 statfs</p>
+          </div>
+        </div>
+
+        <div class="topbar-controls">
+          <div id="layout-switcher" class="seg-control" role="group" aria-label="布局切换">
+            <button type="button" class="seg-btn" data-layout="1x1">单机翻页</button>
+            <button type="button" class="seg-btn active" data-layout="2x2">2×2 网格</button>
+            <button type="button" class="seg-btn" data-layout="3x3">3×3 网格</button>
+          </div>
+
+          <label class="inline-toggle" title="切换是否显示服务端累计的周期/月度流量与月配额剩余">
+            <input id="toggle-cumul" type="checkbox" checked />
+            <span>累计与配额</span>
+          </label>
+
+          <button id="btn-theme" type="button" class="btn btn-outline btn-sm">主题配色</button>
+          <button id="btn-refresh" type="button" class="btn btn-ghost btn-sm">刷新</button>
+          <button id="btn-logout" type="button" class="btn btn-ghost btn-sm">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container main-body">
+      <div class="info-bar">
+        <span>流量统计说明：Agent 只读解析 <code>/proc/net/dev</code>，自动排除 <code>lo</code> 并汇总其余网卡接口的实时 RX/TX 速率；月度与计费周期累计由服务端持久化积分，备注/配额/主题仅存于服务端。</span>
+        <span id="server-time" class="mono">--</span>
+      </div>
+
+      <!-- 翻页栏（单机翻页模式常显；网格模式超过一页时自动显示） -->
+      <div id="pager-bar" class="pager-bar hidden">
+        <button id="btn-prev-page" type="button" class="btn btn-outline btn-sm">◀ 上一页</button>
+        <span id="pager-info" class="pager-info mono">第 1 / 1 页</span>
+        <button id="btn-next-page" type="button" class="btn btn-outline btn-sm">下一页 ▶</button>
+      </div>
+
+      <!-- 节点卡片舞台 -->
+      <section id="nodes-stage" class="nodes-stage layout-2x2"></section>
+    </main>
+  </div>
+
+  <!-- 节点备注与配额元数据编辑弹窗（仅保存于服务端，不下发到 Agent） -->
+  <div id="meta-modal" class="modal-backdrop hidden">
+    <div class="modal-card metal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="meta-modal-title" class="metal-text">编辑节点备注与配额</h2>
+          <p class="modal-sub">仅保存在服务端用于面板展示，绝不下发至被监控 VPS</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal="meta-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="meta-form">
+        <input id="meta-node-id" type="hidden" />
+        <div class="grid-two">
+          <div class="field">
+            <label for="meta-display-name">展示名称</label>
+            <input id="meta-display-name" type="text" maxlength="64" placeholder="留空则显示主机名" />
+          </div>
+          <div class="field">
+            <label for="meta-expire-date">过期时间 (YYYY-MM-DD)</label>
+            <input id="meta-expire-date" type="date" />
+          </div>
+        </div>
+        <div class="grid-two">
+          <div class="field">
+            <label for="meta-website-url">关联网站 (https://)</label>
+            <input id="meta-website-url" type="url" maxlength="240" placeholder="服务商后台地址" />
+          </div>
+          <div class="field">
+            <label for="meta-memo-uid">便签编号</label>
+            <input id="meta-memo-uid" type="text" maxlength="64" placeholder="例如 vps-la-01" />
+          </div>
+        </div>
+        <div class="grid-two">
+          <div class="field">
+            <label for="meta-quota-gb">月配额 (GB，0 表示不限)</label>
+            <input id="meta-quota-gb" type="number" min="0" max="1000000" step="0.5" value="0" />
+          </div>
+          <div class="field">
+            <label for="meta-reset-day">计费周期重置日 (1–28)</label>
+            <input id="meta-reset-day" type="number" min="1" max="28" step="1" value="1" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="meta-notes">自由备注</label>
+          <textarea id="meta-notes" rows="3" maxlength="500" placeholder="机房位置、套餐价格、续费说明等"></textarea>
+        </div>
+        <div class="modal-foot">
+          <button id="btn-delete-node" type="button" class="btn btn-danger btn-sm">从面板移除此节点记录</button>
+          <div class="foot-right">
+            <button type="button" class="btn btn-ghost btn-sm" data-close-modal="meta-modal">取消</button>
+            <button type="submit" class="btn btn-gold btn-sm">保存备注</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主题配色自定义弹窗（仅前端 CSS 变量与服务端面板配置） -->
+  <div id="theme-modal" class="modal-backdrop hidden">
+    <div class="modal-card metal-card">
+      <div class="modal-head">
+        <div>
+          <h2 class="metal-text">面板主题与金属配色</h2>
+          <p class="modal-sub">通过 CSS 变量实时定制并保存在服务端，完全独立于 Agent</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal="theme-modal" aria-label="关闭">✕</button>
+      </div>
+
+      <div id="theme-presets" class="preset-row">
+        <button type="button" class="btn btn-outline btn-sm" data-preset="gold">纯金流光 (默认)</button>
+        <button type="button" class="btn btn-outline btn-sm" data-preset="platinum">铂金银辉</button>
+        <button type="button" class="btn btn-outline btn-sm" data-preset="emerald">黑曜翡翠</button>
+        <button type="button" class="btn btn-outline btn-sm" data-preset="titanium">深海钛蓝</button>
+      </div>
+
+      <form id="theme-form">
+        <div class="color-grid">
+          <label class="color-item"><span>金属暗调 (--gold-1)</span><input id="th-gold-1" type="color" /></label>
+          <label class="color-item"><span>金属亮调 (--gold-2)</span><input id="th-gold-2" type="color" /></label>
+          <label class="color-item"><span>金属主色 (--gold-3)</span><input id="th-gold-3" type="color" /></label>
+          <label class="color-item"><span>高光反光 (--gold-4)</span><input id="th-gold-4" type="color" /></label>
+          <label class="color-item"><span>页面底色 (--bg)</span><input id="th-bg" type="color" /></label>
+          <label class="color-item"><span>卡片底色 (--bg-card)</span><input id="th-bg-card" type="color" /></label>
+          <label class="color-item"><span>正文文字 (--text)</span><input id="th-text" type="color" /></label>
+          <label class="color-item"><span>辅助文字 (--text-muted)</span><input id="th-text-muted" type="color" /></label>
+          <label class="color-item"><span>边框主色 (--border)</span><input id="th-border" type="color" /></label>
+        </div>
+        <div class="modal-foot">
+          <button id="btn-theme-reset" type="button" class="btn btn-ghost btn-sm">恢复默认纯黄金</button>
+          <div class="foot-right">
+            <button type="button" class="btn btn-ghost btn-sm" data-close-modal="theme-modal">取消</button>
+            <button type="submit" class="btn btn-gold btn-sm">保存主题</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-area" class="toast-area"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

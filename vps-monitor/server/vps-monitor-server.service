@@ -1,0 +1,38 @@
+[Unit]
+Description=VPS Monitor Server (TLS-Only Ingest & Gold Panel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vpsmon
+Group=vpsmon
+WorkingDirectory=/opt/vps-monitor/server
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/vps-monitor/server.env
+ExecStart=/usr/bin/python3 /opt/vps-monitor/server/server.py
+Restart=always
+RestartSec=5
+
+# Kernel sandboxing: only /var/lib/vps-monitor is writable
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vps-monitor
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryAccounting=yes
+MemoryHigh=64M
+MemoryMax=96M
+CPUQuota=30%
+
+[Install]
+WantedBy=multi-user.target
