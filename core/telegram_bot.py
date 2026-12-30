@@ -290,36 +290,87 @@ class TelegramEngine:
             payload["reply_markup"] = reply_markup
         return self.api_call("sendMessage", payload, timeout=20)
 
+    STAGE_STATUS_ICONS = {"todo": "⬜", "doing": "🔄", "done": "✅"}
+
     def format_memo_message(self, memo: dict) -> str:
         uid = html.escape(memo["uid"])
         title = html.escape(memo["title"])
         content = html.escape(memo.get("content") or "")
+        group_name = str(memo.get("group_name") or "").strip()
+        memo_type = memo.get("memo_type") or "standard"
+        stages = memo.get("stages") or []
         raw_tags = [t.strip() for t in str(memo.get("tags") or "").replace("，", ",").split(",") if t.strip()]
         tag_str = " ".join(f"#{html.escape(t)}" for t in raw_tags)
         updated_date = html.escape(str(memo.get("updated_at") or "")[:16])
         atts = memo.get("attachments") or []
 
-        lines = [f"📌 <b>{title}</b>  <code>{uid}</code>"]
+        icon = "🗂" if memo_type == "staged" else "📌"
+        head = f"{icon} <b>{title}</b>  <code>{uid}</code>"
+        if group_name:
+            head += f"  [📁 {html.escape(group_name)}]"
+        lines = [head]
+
+        if memo_type == "staged" and stages:
+            done_cnt = sum(1 for st in stages if (st.get("status") or "todo") == "done")
+            lines.append(f"<i>多阶段便签 · 共 {len(stages)} 阶段（已完成 {done_cnt}/{len(stages)}）</i>")
+
         if content:
             lines.append("")
             lines.append(f"<blockquote>{content}</blockquote>")
-        if atts:
-            lines.append(f"📎 附带 <b>{len(atts)}</b> 个加密附件")
+
+        if memo_type == "staged" and stages:
+            for idx, st in enumerate(stages, 1):
+                st_icon = self.STAGE_STATUS_ICONS.get(st.get("status") or "todo", "⬜")
+                st_title = html.escape(st.get("title") or f"阶段 {idx}")
+                st_content = html.escape(st.get("content") or "")
+                st_atts = st.get("attachments") or []
+                st_tags = [
+                    t.strip()
+                    for t in str(st.get("tags") or "").replace("，", ",").split(",")
+                    if t.strip()
+                ]
+                att_badge = f"  📎{len(st_atts)}" if st_atts else ""
+                lines.append("")
+                lines.append(f"{st_icon} <b>阶段 {idx}：{st_title}</b>{att_badge}")
+                if st_content:
+                    lines.append(f"<blockquote>{st_content}</blockquote>")
+                if st_tags:
+                    lines.append("<i>" + " ".join(f"#{html.escape(t)}" for t in st_tags) + "</i>")
+
+        total_atts = len(atts) + sum(len(st.get("attachments") or []) for st in stages)
+        if total_atts:
+            lines.append(f"📎 共附带 <b>{total_atts}</b> 个加密附件")
         meta_parts = [p for p in (tag_str, updated_date) if p]
         if meta_parts:
             lines.append(f"<i>{'  ·  '.join(meta_parts)}</i>")
         return "\n".join(lines)
 
-    def send_memo_with_attachments(self, memo: dict, chat_id: Optional[str] = None) -> int:
-        target = str(chat_id or self.cfg.get("TELEGRAM_CHAT_ID", "")).strip()
-        if not target:
-            raise RuntimeError("未配置目标 TELEGRAM_CHAT_ID")
+    def _send_html_chunked(self, text: str, chat_id: str, limit: int = 3900):
+        if len(text) <= limit:
+            self.send_message(text, chat_id=chat_id)
+            return
+        chunks = []
+        cur = ""
+        for para in text.split("\n\n"):
+            cand = f"{cur}\n\n{para}" if cur else para
+            if len(cand) <= limit:
+                cur = cand
+            else:
+                if cur:
+                    chunks.append(cur)
+                if len(para) <= limit:
+                    cur = para
+                else:
+                    chunks.append(para[: limit - 20] + "\n…（内容过长，完整内容请看网页端）")
+                    cur = ""
+        if cur:
+            chunks.append(cur)
+        for ch in chunks:
+            self.send_message(ch, chat_id=chat_id)
 
-        self.send_message(self.format_memo_message(memo), chat_id=target)
-        raw_atts = self.db.list_attachments_raw("memo", memo["id"])
+    def _dispatch_attachment_list(self, raw_atts: list[dict], target: str, prefix: str) -> tuple[int, int]:
         sent_count = 0
         e2ee_count = 0
-
         for att in raw_atts:
             if att.get("is_e2ee"):
                 e2ee_count += 1
@@ -333,7 +384,7 @@ class TelegramEngine:
                 )
                 continue
 
-            caption = f"📎 [{memo['uid']}] {att['orig_name']}"
+            caption = f"📎 [{prefix}] {att['orig_name']}"
             if len(raw_bytes) > 48 * 1024 * 1024:
                 self.send_message(
                     f"⚠️ 附件 <code>{html.escape(att['orig_name'])}</code> 超过 Telegram Bot 50MB 限制，请前往网页端下载。",
@@ -353,7 +404,6 @@ class TelegramEngine:
                     sent_count += 1
                     continue
                 except Exception:
-                    # Fallback to document if Telegram rejects image dimensions/ratio
                     pass
 
             self.send_document(
@@ -364,6 +414,32 @@ class TelegramEngine:
                 mime_type=att.get("mime_type") or "application/octet-stream",
             )
             sent_count += 1
+        return sent_count, e2ee_count
+
+    def send_memo_with_attachments(self, memo: dict, chat_id: Optional[str] = None) -> int:
+        target = str(chat_id or self.cfg.get("TELEGRAM_CHAT_ID", "")).strip()
+        if not target:
+            raise RuntimeError("未配置目标 TELEGRAM_CHAT_ID")
+
+        self._send_html_chunked(self.format_memo_message(memo), chat_id=target)
+        sent_count, e2ee_count = self._dispatch_attachment_list(
+            self.db.list_attachments_raw("memo", memo["id"]),
+            target=target,
+            prefix=memo["uid"],
+        )
+
+        for idx, st in enumerate(memo.get("stages") or [], 1):
+            st_atts = self.db.list_attachments_raw("memo_stage", st["id"])
+            if not st_atts:
+                continue
+            st_label = str(st.get("title") or f"阶段{idx}")[:16]
+            s_sent, s_e2ee = self._dispatch_attachment_list(
+                st_atts,
+                target=target,
+                prefix=f"{memo['uid']} · 阶段{idx} {st_label}",
+            )
+            sent_count += s_sent
+            e2ee_count += s_e2ee
 
         if e2ee_count > 0:
             self.send_message(
@@ -691,9 +767,17 @@ class TelegramEngine:
             kb_rows = []
             cur_row = []
             for m in memos[:30]:
-                pin = "📌 " if m.get("pinned") else "• "
-                att_icon = f" 📎{len(m['attachments'])}" if m.get("attachments") else ""
-                item_lines.append(f"{pin}<code>{html.escape(m['uid'])}</code>  {html.escape(m['title'])}{att_icon}")
+                pin = "📌 " if m.get("pinned") else ("🗂 " if m.get("memo_type") == "staged" else "• ")
+                grp_badge = f" [{html.escape(m['group_name'])}]" if m.get("group_name") else ""
+                stage_cnt = len(m.get("stages") or [])
+                stage_badge = f" ({stage_cnt}阶段)" if m.get("memo_type") == "staged" and stage_cnt else ""
+                total_atts = len(m.get("attachments") or []) + sum(
+                    len(st.get("attachments") or []) for st in (m.get("stages") or [])
+                )
+                att_icon = f" 📎{total_atts}" if total_atts else ""
+                item_lines.append(
+                    f"{pin}<code>{html.escape(m['uid'])}</code>{grp_badge}  {html.escape(m['title'])}{stage_badge}{att_icon}"
+                )
                 if len(m["uid"].encode("utf-8")) <= 48 and len(kb_rows) < 8:
                     cur_row.append({"text": f"{m['uid'][:16]}", "callback_data": f"memo:{m['uid']}"})
                     if len(cur_row) == 3:

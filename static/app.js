@@ -9,6 +9,14 @@
     hideAmounts: localStorage.getItem("telememo_hide_amounts") === "1",
     activeTab: "memos",
     memos: [],
+    memoGroups: [],
+    memoGroupFilter: "all",
+    memoType: "standard",
+    memoDraftStages: [],
+    activeStageIdx: 0,
+    stageFileTargetIdx: 0,
+    editingMemoGroupId: null,
+    expandedStagedMemos: {},
     events: [],
     transfers: [],
     trPendingFiles: [],
@@ -318,6 +326,10 @@
     for (const m of state.memos) {
       const hit = (m.attachments || []).find((a) => a.id === attId);
       if (hit) return { att: hit, pass: "" };
+      for (const st of m.stages || []) {
+        const stHit = (st.attachments || []).find((a) => a.id === attId);
+        if (stHit) return { att: stHit, pass: "" };
+      }
     }
     for (const t of state.transfers) {
       const hit = (t.attachments || []).find((a) => a.id === attId);
@@ -515,54 +527,331 @@
     }
   }
 
-  // ---------------- MEMOS ----------------
+  // ---------------- MEMOS (STANDARD + MULTI-STAGE + CUSTOM GROUPS) ----------------
+
+  const STAGE_STATUS_META = {
+    todo: { icon: "⬜", label: "待开始", next: "doing" },
+    doing: { icon: "🔄", label: "进行中", next: "done" },
+    done: { icon: "✅", label: "已完成", next: "todo" },
+  };
+
+  const GROUP_ICON_CHOICES = ["📁", "🖥️", "🔐", "🚀", "📚", "💼", "🏠", "🛠️", "🎯", "💡", "✈️", "📌"];
+
+  function getMemoGroupIcon(groupName) {
+    const clean = String(groupName || "").trim().toLowerCase();
+    if (!clean) return "📂";
+    const found = state.memoGroups.find((g) => String(g.name || "").trim().toLowerCase() === clean);
+    return found?.icon || "📁";
+  }
+
+  function syncMemoGroupSelects() {
+    const groups = state.memoGroups || [];
+
+    // 1. Memo modal group selector (with __custom__ option)
+    const memoSel = $("#memo-group-select");
+    if (memoSel) {
+      const prevVal = memoSel.value;
+      const customOpt = memoSel.querySelector('option[value="__custom__"]');
+      Array.from(memoSel.querySelectorAll("option[data-memo-group-opt]")).forEach((o) => o.remove());
+      groups.forEach((g) => {
+        const opt = document.createElement("option");
+        opt.value = g.name;
+        opt.textContent = `${g.icon || "📁"} ${g.name}`;
+        opt.setAttribute("data-memo-group-opt", "1");
+        memoSel.insertBefore(opt, customOpt);
+      });
+      if (prevVal && Array.from(memoSel.options).some((o) => o.value === prevVal)) {
+        memoSel.value = prevVal;
+      }
+    }
+
+    // 2. Transfer-to-memo & Promote-to-memo group selectors
+    ["#tr-memo-group", "#promote-group"].forEach((selStr) => {
+      const sel = $(selStr);
+      if (!sel) return;
+      const prev = sel.value;
+      sel.innerHTML =
+        `<option value="">📂 未分组</option>` +
+        groups
+          .map((g) => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.icon || "📁")} ${escapeHtml(g.name)}</option>`)
+          .join("");
+      if (prev && groups.some((g) => g.name === prev)) sel.value = prev;
+    });
+  }
+
+  function setMemoGroupField(groupName) {
+    syncMemoGroupSelects();
+    const sel = $("#memo-group-select");
+    const custom = $("#memo-group-custom");
+    const clean = String(groupName || "").trim();
+    if (!clean) {
+      sel.value = "";
+      custom.classList.add("hidden");
+      custom.value = "";
+      return;
+    }
+    const matchedOpt = Array.from(sel.options).find(
+      (o) => o.value !== "__custom__" && o.value.toLowerCase() === clean.toLowerCase()
+    );
+    if (matchedOpt) {
+      sel.value = matchedOpt.value;
+      custom.classList.add("hidden");
+      custom.value = "";
+    } else {
+      sel.value = "__custom__";
+      custom.classList.remove("hidden");
+      custom.value = clean;
+    }
+  }
+
+  function getMemoGroupField() {
+    const selVal = $("#memo-group-select").value;
+    if (selVal === "__custom__") return $("#memo-group-custom").value.trim().slice(0, 32);
+    return selVal.trim().slice(0, 32);
+  }
+
+  function renderMemoGroupBar() {
+    const bar = $("#memo-group-bar");
+    if (!bar) return;
+    const total = state.memos.length;
+    const ungroupedCnt = state.memos.filter((m) => !(m.group_name || "").trim()).length;
+
+    const countByGroup = {};
+    state.memos.forEach((m) => {
+      const gn = (m.group_name || "").trim().toLowerCase();
+      if (gn) countByGroup[gn] = (countByGroup[gn] || 0) + 1;
+    });
+
+    if (
+      state.memoGroupFilter !== "all" &&
+      state.memoGroupFilter !== "__ungrouped__" &&
+      !state.memoGroups.some((g) => g.name.toLowerCase() === state.memoGroupFilter.toLowerCase())
+    ) {
+      state.memoGroupFilter = "all";
+    }
+
+    const chips = [
+      `<button type="button" class="cat-chip ${state.memoGroupFilter === "all" ? "active" : ""}" data-memo-group="all">📚 全部 <span class="cat-cnt">${total}</span></button>`,
+    ];
+
+    state.memoGroups.forEach((g) => {
+      const cnt = countByGroup[g.name.toLowerCase()] ?? 0;
+      const isActive = state.memoGroupFilter.toLowerCase() === g.name.toLowerCase();
+      chips.push(
+        `<button type="button" class="cat-chip ${isActive ? "active" : ""}" data-memo-group="${escapeHtml(g.name)}">${escapeHtml(
+          g.icon || "📁"
+        )} ${escapeHtml(g.name)} <span class="cat-cnt">${cnt}</span></button>`
+      );
+    });
+
+    if (ungroupedCnt > 0 || state.memoGroupFilter === "__ungrouped__") {
+      chips.push(
+        `<button type="button" class="cat-chip ${
+          state.memoGroupFilter === "__ungrouped__" ? "active" : ""
+        }" data-memo-group="__ungrouped__">📂 未分组 <span class="cat-cnt">${ungroupedCnt}</span></button>`
+      );
+    }
+
+    bar.innerHTML = chips.join("");
+  }
+
+  function renderMemoGroupsManager() {
+    const box = $("#memo-groups-manage-list");
+    if (!box) return;
+    const managed = state.memoGroups.filter((g) => g.id !== null && g.id !== undefined);
+    if (!managed.length) {
+      box.innerHTML = `<div class="empty-state" style="padding: 20px;">暂无自定义分组，在上方输入名称即可创建！</div>`;
+      return;
+    }
+
+    box.innerHTML = managed
+      .map((g) => {
+        if (state.editingMemoGroupId === g.id) {
+          const iconOpts = GROUP_ICON_CHOICES.map(
+            (ic) => `<option value="${ic}" ${ic === (g.icon || "📁") ? "selected" : ""}>${ic}</option>`
+          ).join("");
+          return `
+            <div class="memo-group-manage-row">
+              <div class="memo-group-edit-inline">
+                <select class="group-icon-select" data-edit-grp-icon="${g.id}">${iconOpts}</select>
+                <input type="text" data-edit-grp-name="${g.id}" value="${escapeHtml(g.name)}" maxlength="32" />
+              </div>
+              <div class="btn-group" style="gap:5px;">
+                <button type="button" class="btn btn-primary btn-sm" data-save-grp="${g.id}">保存</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-cancel-grp-edit="1">取消</button>
+              </div>
+            </div>`;
+        }
+        return `
+          <div class="memo-group-manage-row">
+            <div class="memo-group-manage-info">
+              <span>${escapeHtml(g.icon || "📁")}</span>
+              <span class="memo-group-manage-name">${escapeHtml(g.name)}</span>
+              <span class="badge">${g.count || 0} 条</span>
+            </div>
+            <div class="btn-group" style="gap:4px;">
+              <button type="button" class="btn btn-ghost btn-sm" data-start-edit-grp="${g.id}" title="重命名或改图标">✏️ 编辑</button>
+              <button type="button" class="btn btn-danger-ghost btn-sm" data-del-grp="${g.id}" title="删除此分组（便签移至未分组）">🗑️</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function formatMemoForCopy(m) {
+    if (m.memo_type !== "staged" || !(m.stages && m.stages.length)) {
+      return m.content || "";
+    }
+    const lines = [`【${m.title}】(UID: ${m.uid})`];
+    if (m.content) lines.push(m.content);
+    m.stages.forEach((st, idx) => {
+      const meta = STAGE_STATUS_META[st.status || "todo"] || STAGE_STATUS_META.todo;
+      lines.push(`\n${meta.icon} 阶段 ${idx + 1}：${st.title || `阶段 ${idx + 1}`}`);
+      if (st.content) lines.push(st.content);
+      if (st.tags) lines.push(`标签：${st.tags}`);
+    });
+    return lines.join("\n").trim();
+  }
 
   async function loadMemos() {
     const q = $("#memo-search").value.trim();
     const res = await api(`/api/memos?q=${encodeURIComponent(q)}`);
     state.memos = res.memos || [];
+    state.memoGroups = res.groups || [];
     $("#badge-memos").textContent = state.memos.length;
-    $("#memo-count-label").textContent = q
-      ? `匹配到 ${state.memos.length} 条便签`
-      : `共 ${state.memos.length} 条便签`;
+    syncMemoGroupSelects();
+    renderMemoGroupBar();
     renderMemos();
+    if (!$("#memo-groups-modal").classList.contains("hidden")) {
+      renderMemoGroupsManager();
+    }
   }
 
   function renderMemos() {
     const container = $("#memo-list");
-    if (!state.memos.length) {
+    const q = $("#memo-search").value.trim();
+    let list = state.memos;
+    if (state.memoGroupFilter === "__ungrouped__") {
+      list = list.filter((m) => !(m.group_name || "").trim());
+    } else if (state.memoGroupFilter !== "all") {
+      const target = state.memoGroupFilter.toLowerCase();
+      list = list.filter((m) => (m.group_name || "").trim().toLowerCase() === target);
+    }
+
+    $("#memo-count-label").textContent =
+      q || state.memoGroupFilter !== "all"
+        ? `当前显示 ${list.length} / ${state.memos.length} 条便签`
+        : `共 ${state.memos.length} 条便签`;
+
+    if (!list.length) {
       container.innerHTML = `
         <div class="empty-state" style="grid-column: 1 / -1;">
-          <h3>📭 暂无便签记录</h3>
-          <p>在上方输入自定义 UID 和内容保存后，向 Telegram 机器人发送该 UID 即可随时秒查！</p>
+          <h3>📭 暂无符合条件的便签记录</h3>
+          <p>点击右上角「➕ 新建便签」或「🗂️ 多阶段便签」开始记录，向 Telegram 机器人发送 UID 即可随时秒查！</p>
         </div>
       `;
       return;
     }
 
-    container.innerHTML = state.memos
+    container.innerHTML = list
       .map((m) => {
         const tags = (m.tags || "")
           .split(/[,，\s]+/)
           .map((t) => t.trim())
           .filter(Boolean);
         const atts = m.attachments || [];
+        const isStaged = m.memo_type === "staged";
+        const stages = m.stages || [];
+        const totalAtts = atts.length + stages.reduce((acc, s) => acc + (s.attachments?.length || 0), 0);
+        const doneCount = stages.filter((s) => (s.status || "todo") === "done").length;
+        const grpName = (m.group_name || "").trim();
+
+        let stagesHtml = "";
+        if (isStaged && stages.length) {
+          const isExpanded = Boolean(state.expandedStagedMemos[m.id]);
+          const maxVisible = isExpanded ? stages.length : 4;
+          const visibleStages = stages.slice(0, maxVisible);
+          const hiddenCount = stages.length - visibleStages.length;
+
+          stagesHtml = `<div class="stage-timeline">${visibleStages
+            .map((st, idx) => {
+              const stStatus = st.status || "todo";
+              const meta = STAGE_STATUS_META[stStatus] || STAGE_STATUS_META.todo;
+              const stTags = (st.tags || "")
+                .split(/[,，\s]+/)
+                .map((t) => t.trim())
+                .filter(Boolean);
+              const stAtts = st.attachments || [];
+              return `
+                <div class="stage-card-item status-${escapeHtml(stStatus)}">
+                  <div class="stage-card-head">
+                    <div class="stage-card-title-wrap">
+                      <button type="button" class="stage-status-btn" data-cycle-stage="${st.id}" data-next-status="${meta.next}" title="当前：${meta.label}（点击切换状态）">${meta.icon}</button>
+                      <span class="stage-num-pill">阶段 ${idx + 1}</span>
+                      <span class="stage-card-title">${escapeHtml(st.title || `阶段 ${idx + 1}`)}</span>
+                    </div>
+                    ${
+                      st.content
+                        ? `<button type="button" class="stage-copy-btn" data-copy-stage="${m.id}:${st.id}" title="复制本阶段内容">📋</button>`
+                        : ""
+                    }
+                  </div>
+                  ${st.content ? `<div class="stage-card-body">${escapeHtml(st.content)}</div>` : ""}
+                  ${renderAttachmentsHtml(stAtts, true)}
+                  ${
+                    stTags.length
+                      ? `<div class="stage-card-tags">${stTags
+                          .map((t) => `<span class="tag">#${escapeHtml(t)}</span>`)
+                          .join("")}</div>`
+                      : ""
+                  }
+                </div>`;
+            })
+            .join("")}${
+            hiddenCount > 0
+              ? `<button type="button" class="btn btn-ghost btn-sm stage-expand-btn" data-toggle-expand-stages="${m.id}">▼ 展开剩余 ${hiddenCount} 个阶段</button>`
+              : stages.length > 4
+                ? `<button type="button" class="btn btn-ghost btn-sm stage-expand-btn" data-toggle-expand-stages="${m.id}">▲ 收起部分阶段</button>`
+                : ""
+          }</div>`;
+        }
+
+        const canCopy = Boolean(m.content || (isStaged && stages.length));
 
         return `
-          <article class="memo-card ${m.pinned ? "pinned" : ""}">
+          <article class="memo-card ${m.pinned ? "pinned" : ""} ${isStaged ? "staged-card" : ""}">
             <div>
               <div class="memo-card-top">
-                <button type="button" class="uid-badge" data-copy-uid="${escapeHtml(m.uid)}" title="点击复制 UID（发送给 Telegram 机器人即可取回此便签与附件）">
-                  🔑 UID: ${escapeHtml(m.uid)}
-                </button>
-                <div style="display:flex; gap:5px; align-items:center;">
-                  ${atts.length ? `<span class="tag">📎 ${atts.length} 附件</span>` : ""}
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                  <button type="button" class="uid-badge" data-copy-uid="${escapeHtml(m.uid)}" title="点击复制 UID（发送给 Telegram 机器人即可取回此便签与附件）">
+                    🔑 UID: ${escapeHtml(m.uid)}
+                  </button>
+                  ${
+                    grpName
+                      ? `<button type="button" class="memo-group-badge" data-filter-memo-group="${escapeHtml(
+                          grpName
+                        )}" title="点击仅看此分组">${escapeHtml(getMemoGroupIcon(grpName))} ${escapeHtml(grpName)}</button>`
+                      : ""
+                  }
+                </div>
+                <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
+                  ${
+                    isStaged
+                      ? `<span class="tag tag-green">🗂️ ${stages.length}阶段 · ${doneCount}/${stages.length}</span>`
+                      : ""
+                  }
+                  ${totalAtts ? `<span class="tag">📎 ${totalAtts} 附件</span>` : ""}
                   ${m.pinned ? '<span class="tag tag-warn">📌 置顶</span>' : ""}
                 </div>
               </div>
               <h3 class="memo-title">${escapeHtml(m.title)}</h3>
-              ${m.content ? `<div class="memo-body" style="margin-top: 9px;">${escapeHtml(m.content)}</div>` : ""}
+              ${
+                m.content
+                  ? `<div class="memo-body ${isStaged ? "memo-overview" : ""}" style="margin-top: 9px;">${escapeHtml(m.content)}</div>`
+                  : ""
+              }
               ${renderAttachmentsHtml(atts, true)}
+              ${stagesHtml}
               ${
                 tags.length
                   ? `<div class="memo-tags" style="margin-top: 9px;">${tags
@@ -575,8 +864,17 @@
             <div class="memo-footer">
               <span class="memo-time">${escapeHtml(m.updated_at)}</span>
               <div class="card-actions">
-                ${m.content ? `<button type="button" class="btn btn-ghost btn-sm" data-copy-content="${m.id}" title="复制便签文字">📋 复制</button>` : ""}
-                <button type="button" class="btn btn-ghost btn-sm" data-push-memo="${m.id}" title="立即推送此便签与附件到 Telegram">✈️ 发到TG</button>
+                ${
+                  isStaged
+                    ? `<button type="button" class="btn btn-outline btn-sm" data-add-stage-memo="${m.id}" title="为此便签追加一个新阶段">➕ 阶段</button>`
+                    : ""
+                }
+                ${
+                  canCopy
+                    ? `<button type="button" class="btn btn-ghost btn-sm" data-copy-content="${m.id}" title="复制便签文字">📋 复制</button>`
+                    : ""
+                }
+                <button type="button" class="btn btn-ghost btn-sm" data-push-memo="${m.id}" title="立即推送此便签、所有阶段与附件到 Telegram">✈️ 发到TG</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-edit-memo="${m.id}">✏️ 编辑</button>
                 <button type="button" class="btn btn-danger-ghost btn-sm" data-del-memo="${m.id}">🗑️</button>
               </div>
@@ -610,6 +908,147 @@
       .join("");
   }
 
+  function createEmptyStageDraft(idx) {
+    return {
+      id: null,
+      title: `阶段 ${idx + 1}`,
+      content: "",
+      tags: "",
+      status: idx === 0 ? "doing" : "todo",
+      existingAtts: [],
+      pendingFiles: [],
+    };
+  }
+
+  function syncStageDraftsFromDom() {
+    const items = $$("#memo-stages-list .stage-editor-item");
+    items.forEach((el) => {
+      const idx = Number(el.dataset.stageIdx);
+      const st = state.memoDraftStages[idx];
+      if (!st) return;
+      const tInp = el.querySelector('[data-st-field="title"]');
+      const cInp = el.querySelector('[data-st-field="content"]');
+      const gInp = el.querySelector('[data-st-field="tags"]');
+      const sSel = el.querySelector('[data-st-field="status"]');
+      if (tInp) st.title = tInp.value;
+      if (cInp) st.content = cInp.value;
+      if (gInp) st.tags = gInp.value;
+      if (sSel) st.status = sSel.value;
+    });
+  }
+
+  function renderStageEditorList() {
+    const box = $("#memo-stages-list");
+    if (!box) return;
+    if (!state.memoDraftStages.length) {
+      box.innerHTML = `<div class="empty-state" style="padding: 16px;">暂无阶段，点击右上角「➕ 添加阶段」即可自由划分多个阶段</div>`;
+      return;
+    }
+
+    box.innerHTML = state.memoDraftStages
+      .map((st, idx) => {
+        const exChips = (st.existingAtts || [])
+          .map(
+            (a) => `
+            <div class="pending-chip">
+              <span>${a.is_image ? "🖼️" : "📄"}</span>
+              <span class="pending-chip-name" title="${escapeHtml(a.orig_name)}">${escapeHtml(a.orig_name)}</span>
+              <span class="pending-chip-size">${formatBytes(a.size_bytes)}</span>
+              <button type="button" class="pending-chip-rm" data-del-stage-att="${escapeHtml(a.id)}" data-stage-idx="${idx}" title="永久删除此阶段附件">✕</button>
+            </div>`
+          )
+          .join("");
+        const pendChips = (st.pendingFiles || [])
+          .map((f, fIdx) => {
+            const isImg = SAFE_IMAGE_MIMES.has((f.type || "").toLowerCase());
+            return `
+              <div class="pending-chip">
+                <span>${isImg ? "🖼️" : "📄"}</span>
+                <span class="pending-chip-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+                <span class="pending-chip-size">${formatBytes(f.size)}</span>
+                <button type="button" class="pending-chip-rm" data-rm-stage-pending="${idx}" data-rm-idx="${fIdx}" title="移除待上传文件">✕</button>
+              </div>`;
+          })
+          .join("");
+
+        return `
+          <div class="stage-editor-item" data-stage-idx="${idx}">
+            <div class="stage-editor-head">
+              <span class="stage-num-pill">阶段 ${idx + 1}</span>
+              <input type="text" data-st-field="title" value="${escapeHtml(st.title || "")}" maxlength="120" placeholder="阶段标题，如: 准备材料 / 执行部署" />
+              <select data-st-field="status" title="阶段状态">
+                <option value="todo" ${st.status === "todo" ? "selected" : ""}>⬜ 待开始</option>
+                <option value="doing" ${st.status === "doing" ? "selected" : ""}>🔄 进行中</option>
+                <option value="done" ${st.status === "done" ? "selected" : ""}>✅ 已完成</option>
+              </select>
+              <div class="stage-editor-tools">
+                <button type="button" class="mini-action-btn" data-st-move="up" data-stage-idx="${idx}" ${idx === 0 ? "disabled" : ""} title="上移阶段">⬆</button>
+                <button type="button" class="mini-action-btn" data-st-move="down" data-stage-idx="${idx}" ${idx === state.memoDraftStages.length - 1 ? "disabled" : ""} title="下移阶段">⬇</button>
+                <button type="button" class="btn btn-danger-ghost btn-sm" data-st-del="${idx}" title="删除此阶段">🗑️</button>
+              </div>
+            </div>
+            <textarea data-st-field="content" rows="3" placeholder="写下本阶段的内容、备忘、命令或记录（支持 Ctrl+V 粘贴截图到此阶段）...">${escapeHtml(st.content || "")}</textarea>
+            <div class="stage-editor-subrow">
+              <input type="text" data-st-field="tags" value="${escapeHtml(st.tags || "")}" placeholder="本阶段标签（选填，逗号分隔）" />
+            </div>
+            ${exChips ? `<div class="memo-edit-atts" style="margin-bottom:0;">${exChips}</div>` : ""}
+            ${pendChips ? `<div class="pending-files" style="margin-top:0;">${pendChips}</div>` : ""}
+            <div class="stage-dropzone" data-stage-dropzone="${idx}" tabindex="0">
+              🖼️ 点击或拖拽图片/文件添加到【阶段 ${idx + 1}】（单文件上限 50MB）
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function setMemoModalType(type) {
+    state.memoType = type === "staged" ? "staged" : "standard";
+    $$("#memo-type-switcher .type-seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.memoType === state.memoType)
+    );
+    const isStaged = state.memoType === "staged";
+    $("#memo-stages-section").classList.toggle("hidden", !isStaged);
+    const contentEl = $("#memo-content");
+    const contentLabel = $("#memo-content-label");
+    const attLabel = $("#memo-att-label");
+
+    if (isStaged) {
+      contentEl.rows = 2;
+      contentEl.placeholder = "可选：写一段整体目标或说明（留空则直接展示下方各阶段内容）...";
+      contentLabel.innerHTML = '便签总览说明 <span class="opt">(选填，具体内容写在下方各个阶段)</span>';
+      attLabel.innerHTML = '主便签公共附件 <span class="opt">(选填，各阶段也有各自独立的图片与文件上传区)</span>';
+      if (!state.memoDraftStages.length) {
+        state.memoDraftStages = [createEmptyStageDraft(0), createEmptyStageDraft(1)];
+      }
+      renderStageEditorList();
+    } else {
+      contentEl.rows = 5;
+      contentEl.placeholder = "写下容易忘的账号、地址、命令、备忘信息，或直接粘贴截图...";
+      contentLabel.innerHTML =
+        '便签内容 <span class="opt">(有图片/文件附件时可留空 · Ctrl+Enter 快捷保存 · 支持 Ctrl+V 粘贴截图)</span>';
+      attLabel.innerHTML =
+        '图片与文件附件 <span class="opt">(服务端落盘加密存储 · Telegram 发送 UID 同步下发)</span>';
+    }
+  }
+
+  function appendStageFiles(stageIdx, fileList) {
+    const st = state.memoDraftStages[stageIdx];
+    if (!st) return;
+    syncStageDraftsFromDom();
+    let added = 0;
+    for (const f of Array.from(fileList || [])) {
+      if (f.size > MAX_FILE_BYTES) {
+        showToast(`「${f.name}」超过 50MB 上限，已跳过`, "error");
+        continue;
+      }
+      st.pendingFiles.push(f);
+      added++;
+    }
+    if (added > 0) {
+      renderStageEditorList();
+    }
+  }
+
   function closeMemoModal() {
     $("#memo-modal").classList.add("hidden");
   }
@@ -619,19 +1058,31 @@
     $("#memo-form").reset();
     state.memoPendingFiles = [];
     state.memoExistingAtts = [];
+    state.memoDraftStages = [];
+    state.activeStageIdx = 0;
     renderMemoExistingAtts();
     renderPendingFiles([], "#memo-att-pending", "memo");
+    setMemoGroupField(
+      state.memoGroupFilter !== "all" && state.memoGroupFilter !== "__ungrouped__"
+        ? state.memoGroupFilter
+        : ""
+    );
+    setMemoModalType("standard");
     $("#memo-form-title").textContent = "✍️ 新建随身便签";
     $("#memo-submit-btn").textContent = "💾 保存便签";
   }
 
-  function openNewMemoModal() {
+  function openNewMemoModal(initialType = "standard") {
     resetMemoForm();
+    setMemoModalType(initialType);
+    if (initialType === "staged") {
+      $("#memo-form-title").textContent = "🗂️ 新建多阶段便签";
+    }
     $("#memo-modal").classList.remove("hidden");
     setTimeout(() => $("#memo-uid").focus(), 60);
   }
 
-  function startEditMemo(memo) {
+  function startEditMemo(memo, appendNewStage = false) {
     resetMemoForm();
     $("#memo-edit-id").value = memo.id;
     $("#memo-uid").value = memo.uid;
@@ -641,10 +1092,41 @@
     $("#memo-pinned").checked = Boolean(memo.pinned);
     state.memoExistingAtts = [...(memo.attachments || [])];
     renderMemoExistingAtts();
+    setMemoGroupField(memo.group_name || "");
+
+    const targetType = appendNewStage ? "staged" : memo.memo_type || "standard";
+    if (targetType === "staged") {
+      state.memoDraftStages = (memo.stages || []).map((st) => ({
+        id: st.id,
+        title: st.title || "",
+        content: st.content || "",
+        tags: st.tags || "",
+        status: st.status || "todo",
+        existingAtts: [...(st.attachments || [])],
+        pendingFiles: [],
+      }));
+      if (appendNewStage || !state.memoDraftStages.length) {
+        state.memoDraftStages.push(createEmptyStageDraft(state.memoDraftStages.length));
+      }
+      state.activeStageIdx = Math.max(0, state.memoDraftStages.length - 1);
+    }
+    setMemoModalType(targetType);
+
     $("#memo-form-title").textContent = `✏️ 编辑便签 [${memo.uid}]`;
     $("#memo-submit-btn").textContent = "💾 更新便签";
     $("#memo-modal").classList.remove("hidden");
-    setTimeout(() => $("#memo-content").focus(), 60);
+    if (appendNewStage) {
+      setTimeout(() => {
+        const lastEl = $(`#memo-stages-list .stage-editor-item[data-stage-idx="${state.memoDraftStages.length - 1}"] [data-st-field="title"]`);
+        if (lastEl) {
+          lastEl.scrollIntoView({ behavior: "smooth", block: "center" });
+          lastEl.focus();
+          lastEl.select();
+        }
+      }, 80);
+    } else {
+      setTimeout(() => $("#memo-content").focus(), 60);
+    }
   }
 
   // ---------------- REAL-TIME TRANSFER (PHONE <-> PC) ----------------
@@ -1873,7 +2355,226 @@
       }
     });
 
-    $("#btn-new-memo").addEventListener("click", openNewMemoModal);
+    $("#btn-new-memo").addEventListener("click", () => openNewMemoModal("standard"));
+    $("#btn-new-staged-memo").addEventListener("click", () => openNewMemoModal("staged"));
+
+    // Memo group filter bar & manager modal
+    $("#memo-group-bar").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-memo-group]");
+      if (!chip) return;
+      state.memoGroupFilter = chip.dataset.memoGroup;
+      renderMemoGroupBar();
+      renderMemos();
+    });
+
+    $("#btn-manage-memo-groups").addEventListener("click", () => {
+      state.editingMemoGroupId = null;
+      $("#new-memo-group-name").value = "";
+      renderMemoGroupsManager();
+      $("#memo-groups-modal").classList.remove("hidden");
+      setTimeout(() => $("#new-memo-group-name").focus(), 60);
+    });
+
+    $("#memo-group-create-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("#new-memo-group-name").value.trim();
+      const icon = $("#new-memo-group-icon").value || "📁";
+      if (!name) return;
+      try {
+        await api("/api/memo-groups", { method: "POST", body: JSON.stringify({ name, icon }) });
+        $("#new-memo-group-name").value = "";
+        showToast(`分组「${name}」已创建`, "success");
+        await loadMemos();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    $("#memo-groups-manage-list").addEventListener("click", async (e) => {
+      const startBtn = e.target.closest("[data-start-edit-grp]");
+      if (startBtn) {
+        state.editingMemoGroupId = Number(startBtn.dataset.startEditGrp);
+        renderMemoGroupsManager();
+        return;
+      }
+      if (e.target.closest("[data-cancel-grp-edit]")) {
+        state.editingMemoGroupId = null;
+        renderMemoGroupsManager();
+        return;
+      }
+      const saveBtn = e.target.closest("[data-save-grp]");
+      if (saveBtn) {
+        const gid = Number(saveBtn.dataset.saveGrp);
+        const nameInp = $(`[data-edit-grp-name="${gid}"]`);
+        const iconSel = $(`[data-edit-grp-icon="${gid}"]`);
+        const newName = (nameInp?.value || "").trim();
+        const newIcon = iconSel?.value || "📁";
+        if (!newName) {
+          showToast("分组名称不能为空", "error");
+          return;
+        }
+        try {
+          await api(`/api/memo-groups/${gid}`, {
+            method: "PUT",
+            body: JSON.stringify({ name: newName, icon: newIcon }),
+          });
+          state.editingMemoGroupId = null;
+          showToast(`分组已更新为「${newName}」`, "success");
+          await loadMemos();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+      const delBtn = e.target.closest("[data-del-grp]");
+      if (delBtn) {
+        const gid = Number(delBtn.dataset.delGrp);
+        const g = state.memoGroups.find((x) => x.id === gid);
+        if (!g || !confirm(`确定删除分组「${g.name}」吗？（该分组下已有便签会自动保留并移至「未分组」）`)) return;
+        try {
+          await api(`/api/memo-groups/${gid}`, { method: "DELETE" });
+          showToast(`分组「${g.name}」已删除`);
+          await loadMemos();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      }
+    });
+
+    // Memo modal type switcher, custom group toggle & stage editor controls
+    $("#memo-type-switcher").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-memo-type]");
+      if (!btn) return;
+      if (state.memoType === "staged") syncStageDraftsFromDom();
+      setMemoModalType(btn.dataset.memoType);
+    });
+
+    $("#memo-group-select").addEventListener("change", () => {
+      const isCustom = $("#memo-group-select").value === "__custom__";
+      $("#memo-group-custom").classList.toggle("hidden", !isCustom);
+      if (isCustom) $("#memo-group-custom").focus();
+    });
+
+    $("#btn-add-stage").addEventListener("click", () => {
+      syncStageDraftsFromDom();
+      state.memoDraftStages.push(createEmptyStageDraft(state.memoDraftStages.length));
+      state.activeStageIdx = state.memoDraftStages.length - 1;
+      renderStageEditorList();
+      const lastTitle = $(
+        `#memo-stages-list .stage-editor-item[data-stage-idx="${state.activeStageIdx}"] [data-st-field="title"]`
+      );
+      if (lastTitle) {
+        lastTitle.focus();
+        lastTitle.select();
+      }
+    });
+
+    $("#memo-stage-file-input").addEventListener("change", () => {
+      const inp = $("#memo-stage-file-input");
+      appendStageFiles(state.stageFileTargetIdx, inp.files);
+      inp.value = "";
+    });
+
+    $("#memo-stages-list").addEventListener("focusin", (e) => {
+      const item = e.target.closest(".stage-editor-item");
+      if (item) state.activeStageIdx = Number(item.dataset.stageIdx);
+    });
+
+    $("#memo-stages-list").addEventListener("dragover", (e) => {
+      const dz = e.target.closest("[data-stage-dropzone]");
+      if (!dz) return;
+      e.preventDefault();
+      dz.classList.add("dragover");
+    });
+
+    $("#memo-stages-list").addEventListener("dragleave", (e) => {
+      const dz = e.target.closest("[data-stage-dropzone]");
+      if (dz) dz.classList.remove("dragover");
+    });
+
+    $("#memo-stages-list").addEventListener("drop", (e) => {
+      const dz = e.target.closest("[data-stage-dropzone]");
+      if (!dz) return;
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      const sIdx = Number(dz.dataset.stageDropzone);
+      if (e.dataTransfer?.files?.length) {
+        appendStageFiles(sIdx, e.dataTransfer.files);
+      }
+    });
+
+    $("#memo-stages-list").addEventListener("click", async (e) => {
+      const dz = e.target.closest("[data-stage-dropzone]");
+      if (dz) {
+        state.stageFileTargetIdx = Number(dz.dataset.stageDropzone);
+        state.activeStageIdx = state.stageFileTargetIdx;
+        $("#memo-stage-file-input").click();
+        return;
+      }
+
+      const moveBtn = e.target.closest("[data-st-move]");
+      if (moveBtn) {
+        syncStageDraftsFromDom();
+        const idx = Number(moveBtn.dataset.stageIdx);
+        const dir = moveBtn.dataset.stMove;
+        const target = dir === "up" ? idx - 1 : idx + 1;
+        if (target >= 0 && target < state.memoDraftStages.length) {
+          const tmp = state.memoDraftStages[idx];
+          state.memoDraftStages[idx] = state.memoDraftStages[target];
+          state.memoDraftStages[target] = tmp;
+          state.activeStageIdx = target;
+          renderStageEditorList();
+        }
+        return;
+      }
+
+      const delStageBtn = e.target.closest("[data-st-del]");
+      if (delStageBtn) {
+        syncStageDraftsFromDom();
+        const idx = Number(delStageBtn.dataset.stDel);
+        if (state.memoDraftStages.length <= 1) {
+          showToast("多阶段便签至少需保留 1 个阶段", "info");
+          return;
+        }
+        state.memoDraftStages.splice(idx, 1);
+        state.activeStageIdx = Math.max(0, Math.min(state.activeStageIdx, state.memoDraftStages.length - 1));
+        renderStageEditorList();
+        return;
+      }
+
+      const rmPend = e.target.closest("[data-rm-stage-pending]");
+      if (rmPend) {
+        syncStageDraftsFromDom();
+        const sIdx = Number(rmPend.dataset.rmStagePending);
+        const fIdx = Number(rmPend.dataset.rmIdx);
+        if (state.memoDraftStages[sIdx]) {
+          state.memoDraftStages[sIdx].pendingFiles.splice(fIdx, 1);
+          renderStageEditorList();
+        }
+        return;
+      }
+
+      const delAtt = e.target.closest("[data-del-stage-att]");
+      if (delAtt) {
+        const attId = delAtt.dataset.delStageAtt;
+        const sIdx = Number(delAtt.dataset.stageIdx);
+        if (!confirm("确定从加密保险库永久删除这个阶段附件吗？")) return;
+        try {
+          syncStageDraftsFromDom();
+          await api(`/api/attachments/${encodeURIComponent(attId)}`, { method: "DELETE" });
+          if (state.memoDraftStages[sIdx]) {
+            state.memoDraftStages[sIdx].existingAtts = state.memoDraftStages[sIdx].existingAtts.filter(
+              (a) => a.id !== attId
+            );
+          }
+          renderStageEditorList();
+          await loadMemos();
+          showToast("阶段附件已安全销毁");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      }
+    });
 
     $("#ev-cat-select").addEventListener("change", () => {
       const isCustom = $("#ev-cat-select").value === "__custom__";
@@ -1896,21 +2597,50 @@
       renderEvents();
     });
 
-    // Save / Update Memo (with optional encrypted image & file attachments)
+    // Save / Update Memo (standard or multi-stage, with custom group & encrypted attachments)
     $("#memo-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const editId = $("#memo-edit-id").value;
       const submitBtn = $("#memo-submit-btn");
       const hasAtts = state.memoPendingFiles.length > 0 || state.memoExistingAtts.length > 0;
+      const isStaged = state.memoType === "staged";
+      const groupName = getMemoGroupField();
+
       const payload = {
         uid: $("#memo-uid").value.trim(),
         title: $("#memo-title").value.trim(),
         tags: $("#memo-tags").value.trim(),
         content: $("#memo-content").value.trim(),
         pinned: $("#memo-pinned").checked,
+        memo_type: state.memoType,
+        group_name: groupName,
         has_attachments: hasAtts,
       };
-      if (!payload.content && !hasAtts) {
+
+      let keptDraftStages = [];
+      if (isStaged) {
+        syncStageDraftsFromDom();
+        keptDraftStages = state.memoDraftStages.filter(
+          (st) =>
+            (st.title || "").trim() ||
+            (st.content || "").trim() ||
+            (st.tags || "").trim() ||
+            (st.existingAtts && st.existingAtts.length > 0) ||
+            (st.pendingFiles && st.pendingFiles.length > 0)
+        );
+        if (!keptDraftStages.length) {
+          showToast("请至少填写 1 个阶段的标题、内容或附件", "error");
+          return;
+        }
+        payload.stages = keptDraftStages.map((st, idx) => ({
+          id: st.id || undefined,
+          title: (st.title || "").trim() || `阶段 ${idx + 1}`,
+          content: (st.content || "").trim(),
+          tags: (st.tags || "").trim(),
+          status: st.status || "todo",
+          has_attachments: (st.existingAtts?.length || 0) + (st.pendingFiles?.length || 0) > 0,
+        }));
+      } else if (!payload.content && !hasAtts) {
         showToast("便签内容和图片/文件附件不能同时为空", "error");
         return;
       }
@@ -1929,8 +2659,20 @@
 
         if (state.memoPendingFiles.length > 0) {
           for (let i = 0; i < state.memoPendingFiles.length; i++) {
-            submitBtn.textContent = `加密上传附件 (${i + 1}/${state.memoPendingFiles.length})...`;
+            submitBtn.textContent = `加密上传主附件 (${i + 1}/${state.memoPendingFiles.length})...`;
             await uploadAttachment("memo", memoObj.id, state.memoPendingFiles[i]);
+          }
+        }
+
+        if (isStaged && keptDraftStages.length && memoObj.stages) {
+          for (let sIdx = 0; sIdx < keptDraftStages.length; sIdx++) {
+            const files = keptDraftStages[sIdx].pendingFiles || [];
+            const savedStage = memoObj.stages[sIdx];
+            if (!files.length || !savedStage) continue;
+            for (let fIdx = 0; fIdx < files.length; fIdx++) {
+              submitBtn.textContent = `上传阶段 ${sIdx + 1} 附件 (${fIdx + 1}/${files.length})...`;
+              await uploadAttachment("memo_stage", savedStage.id, files[fIdx]);
+            }
           }
         }
 
@@ -2001,8 +2743,14 @@
 
       const memoOpen = !$("#memo-modal").classList.contains("hidden");
       if (memoOpen) {
-        appendFilesToQueue(pastedFiles, "memo");
-        showToast(`📸 已将 ${pastedFiles.length} 个剪贴板文件加入便签附件`, "success");
+        if (state.memoType === "staged" && state.memoDraftStages.length > 0) {
+          const targetIdx = Math.max(0, Math.min(state.activeStageIdx, state.memoDraftStages.length - 1));
+          appendStageFiles(targetIdx, pastedFiles);
+          showToast(`📸 已将 ${pastedFiles.length} 个剪贴板文件加入【阶段 ${targetIdx + 1}】附件`, "success");
+        } else {
+          appendFilesToQueue(pastedFiles, "memo");
+          showToast(`📸 已将 ${pastedFiles.length} 个剪贴板文件加入便签附件`, "success");
+        }
       } else if (state.activeTab === "transfer" && $("#login-overlay").classList.contains("hidden")) {
         appendFilesToQueue(pastedFiles, "tr");
         showToast(`📸 已将 ${pastedFiles.length} 个剪贴板文件加入互传队列`, "success");
@@ -2165,6 +2913,7 @@
       const saveToMemo = !isE2ee && $("#tr-save-memo").checked;
       const memoOpts = {
         uid: $("#tr-memo-uid").value.trim(),
+        group_name: $("#tr-memo-group")?.value || "",
         title: $("#tr-memo-title").value.trim(),
         tags: $("#tr-memo-tags").value.trim() || "极速互传",
       };
@@ -2397,6 +3146,7 @@
       const tr = state.transfers.find((x) => x.id === tid);
       if (!tr) return;
       const uid = $("#promote-uid").value.trim();
+      const group_name = $("#promote-group")?.value || "";
       const title = $("#promote-title").value.trim();
       const tags = $("#promote-tags").value.trim() || "极速互传";
 
@@ -2404,7 +3154,7 @@
         if (!tr.is_e2ee) {
           const res = await api(`/api/transfers/${tid}/promote`, {
             method: "POST",
-            body: JSON.stringify({ uid, title, tags }),
+            body: JSON.stringify({ uid, group_name, title, tags }),
           });
           showToast(res.message, "success");
           if (res.transfer) handleSseEvent({ type: "updated", transfer: res.transfer });
@@ -2424,6 +3174,7 @@
             method: "POST",
             body: JSON.stringify({
               uid: finalUid,
+              group_name,
               title: title || (atts[0]?.orig_name?.slice(0, 32) || ""),
               content: dec.text,
               tags,
@@ -2458,10 +3209,53 @@
         copyText(uidBtn.dataset.copyUid, `UID: ${uidBtn.dataset.copyUid}`);
         return;
       }
+      const grpBadge = e.target.closest("[data-filter-memo-group]");
+      if (grpBadge) {
+        state.memoGroupFilter = grpBadge.dataset.filterMemoGroup;
+        renderMemoGroupBar();
+        renderMemos();
+        return;
+      }
+      const toggleExp = e.target.closest("[data-toggle-expand-stages]");
+      if (toggleExp) {
+        const mid = Number(toggleExp.dataset.toggleExpandStages);
+        state.expandedStagedMemos[mid] = !state.expandedStagedMemos[mid];
+        renderMemos();
+        return;
+      }
+      const cycleStageBtn = e.target.closest("[data-cycle-stage]");
+      if (cycleStageBtn) {
+        const stId = Number(cycleStageBtn.dataset.cycleStage);
+        const nextStatus = cycleStageBtn.dataset.nextStatus || "done";
+        try {
+          await api(`/api/memo-stages/${stId}`, {
+            method: "PUT",
+            body: JSON.stringify({ status: nextStatus }),
+          });
+          await loadMemos();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+      const copyStageBtn = e.target.closest("[data-copy-stage]");
+      if (copyStageBtn) {
+        const [midStr, sidStr] = copyStageBtn.dataset.copyStage.split(":");
+        const m = state.memos.find((x) => x.id === Number(midStr));
+        const st = m?.stages?.find((s) => s.id === Number(sidStr));
+        if (st?.content) copyText(st.content, `阶段「${st.title}」内容`);
+        return;
+      }
+      const addStageMemoBtn = e.target.closest("[data-add-stage-memo]");
+      if (addStageMemoBtn) {
+        const m = state.memos.find((x) => x.id === Number(addStageMemoBtn.dataset.addStageMemo));
+        if (m) startEditMemo(m, true);
+        return;
+      }
       const copyBtn = e.target.closest("[data-copy-content]");
       if (copyBtn) {
         const m = state.memos.find((x) => x.id === Number(copyBtn.dataset.copyContent));
-        if (m) copyText(m.content, "便签内容");
+        if (m) copyText(formatMemoForCopy(m), "便签内容");
         return;
       }
       const pushBtn = e.target.closest("[data-push-memo]");

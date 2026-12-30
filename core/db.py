@@ -386,9 +386,38 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS memo_groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    icon TEXT NOT NULL DEFAULT '📁',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS memo_stages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memo_id INTEGER NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'todo',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (memo_id) REFERENCES memos(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_memo_stages_memo ON memo_stages(memo_id, sort_order, id);
+
                 CREATE INDEX IF NOT EXISTS idx_attachments_owner ON attachments(owner_type, owner_id);
                 """
             )
+            # Non-destructive migration for memos.memo_type and memos.group_name on existing databases
+            memo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(memos)").fetchall()}
+            if "memo_type" not in memo_cols:
+                conn.execute("ALTER TABLE memos ADD COLUMN memo_type TEXT NOT NULL DEFAULT 'standard'")
+            if "group_name" not in memo_cols:
+                conn.execute("ALTER TABLE memos ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
             # Non-destructive migration for events.category on existing databases
             ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
             if "category" not in ev_cols:
@@ -459,7 +488,7 @@ class Database:
         e2ee_meta: str = "",
         is_image_override: Optional[bool] = None,
     ) -> dict:
-        if owner_type not in ("memo", "transfer"):
+        if owner_type not in ("memo", "transfer", "memo_stage"):
             raise ValueError("无效的附件归属类型")
         clean_name = Path(str(orig_name or "file.bin").replace("\\", "/")).name.strip() or "file.bin"
         clean_name = "".join(ch for ch in clean_name if ord(ch) >= 32)[:180]
@@ -525,29 +554,301 @@ class Database:
             vault.delete_blob(row["storage_name"])
             return True
 
+    # ---------------- MEMO GROUPS & STAGES ----------------
+
+    VALID_STAGE_STATUSES = ("todo", "doing", "done")
+
+    @staticmethod
+    def _normalize_group_name(raw: str) -> str:
+        return str(raw or "").strip()[:32]
+
+    @staticmethod
+    def _normalize_group_icon(raw: str) -> str:
+        val = str(raw or "📁").strip()[:8]
+        return val or "📁"
+
+    @classmethod
+    def _normalize_stage_status(cls, raw: str) -> str:
+        val = str(raw or "todo").strip().lower()
+        return val if val in cls.VALID_STAGE_STATUSES else "todo"
+
+    def _ensure_memo_group_exists(self, conn: sqlite3.Connection, group_name: str, now_str: str):
+        clean = self._normalize_group_name(group_name)
+        if not clean:
+            return
+        exists = conn.execute(
+            "SELECT id FROM memo_groups WHERE name = ? COLLATE NOCASE", (clean,)
+        ).fetchone()
+        if not exists:
+            max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM memo_groups").fetchone()[0]
+            conn.execute(
+                "INSERT INTO memo_groups (name, icon, sort_order, created_at) VALUES (?, '📁', ?, ?)",
+                (clean, int(max_order) + 1, now_str),
+            )
+
+    def list_memo_groups(self) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM memo_groups ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
+            counts_rows = conn.execute(
+                "SELECT group_name, COUNT(*) AS cnt FROM memos WHERE TRIM(group_name) != '' GROUP BY group_name COLLATE NOCASE"
+            ).fetchall()
+            count_map = {str(r["group_name"]).strip().lower(): int(r["cnt"]) for r in counts_rows}
+            items = []
+            seen_lower = set()
+            for r in rows:
+                d = dict(r)
+                key = d["name"].strip().lower()
+                seen_lower.add(key)
+                d["count"] = count_map.get(key, 0)
+                items.append(d)
+            # Include any orphan group_name present in memos but not yet in memo_groups
+            for r in counts_rows:
+                raw_name = str(r["group_name"]).strip()
+                if raw_name and raw_name.lower() not in seen_lower:
+                    seen_lower.add(raw_name.lower())
+                    items.append(
+                        {
+                            "id": None,
+                            "name": raw_name,
+                            "icon": "📁",
+                            "sort_order": 9999,
+                            "created_at": "",
+                            "count": int(r["cnt"]),
+                        }
+                    )
+            return items
+
+    def create_memo_group(self, name: str, icon: str = "📁", tz: Optional[datetime.timezone] = None) -> dict:
+        clean_name = self._normalize_group_name(name)
+        if not clean_name:
+            raise ValueError("分组名称不能为空")
+        if clean_name in ("all", "__ungrouped__", "__custom__"):
+            raise ValueError("分组名称不能使用系统保留词")
+        clean_icon = self._normalize_group_icon(icon)
+        now_str = self._now_iso(tz or datetime.timezone.utc)
+        with self._lock, self._connect() as conn:
+            dup = conn.execute(
+                "SELECT id FROM memo_groups WHERE name = ? COLLATE NOCASE", (clean_name,)
+            ).fetchone()
+            if dup:
+                raise ValueError(f"分组「{clean_name}」已存在")
+            max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM memo_groups").fetchone()[0]
+            cur = conn.execute(
+                "INSERT INTO memo_groups (name, icon, sort_order, created_at) VALUES (?, ?, ?, ?)",
+                (clean_name, clean_icon, int(max_order) + 1, now_str),
+            )
+            row = conn.execute("SELECT * FROM memo_groups WHERE id = ?", (cur.lastrowid,)).fetchone()
+            d = dict(row)
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM memos WHERE group_name = ? COLLATE NOCASE", (clean_name,)
+            ).fetchone()[0]
+            d["count"] = int(cnt)
+            return d
+
+    def update_memo_group(self, group_id: int, name: str, icon: Optional[str] = None) -> dict:
+        clean_name = self._normalize_group_name(name)
+        if not clean_name:
+            raise ValueError("分组名称不能为空")
+        if clean_name in ("all", "__ungrouped__", "__custom__"):
+            raise ValueError("分组名称不能使用系统保留词")
+        with self._lock, self._connect() as conn:
+            old = conn.execute("SELECT * FROM memo_groups WHERE id = ?", (int(group_id),)).fetchone()
+            if not old:
+                raise ValueError("分组不存在")
+            dup = conn.execute(
+                "SELECT id FROM memo_groups WHERE name = ? COLLATE NOCASE AND id != ?",
+                (clean_name, int(group_id)),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"分组「{clean_name}」已存在")
+            new_icon = self._normalize_group_icon(icon if icon is not None else old["icon"])
+            conn.execute(
+                "UPDATE memo_groups SET name = ?, icon = ? WHERE id = ?",
+                (clean_name, new_icon, int(group_id)),
+            )
+            conn.execute(
+                "UPDATE memos SET group_name = ? WHERE group_name = ? COLLATE NOCASE",
+                (clean_name, old["name"]),
+            )
+            row = conn.execute("SELECT * FROM memo_groups WHERE id = ?", (int(group_id),)).fetchone()
+            d = dict(row)
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM memos WHERE group_name = ? COLLATE NOCASE", (clean_name,)
+            ).fetchone()[0]
+            d["count"] = int(cnt)
+            return d
+
+    def delete_memo_group(self, group_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            old = conn.execute("SELECT name FROM memo_groups WHERE id = ?", (int(group_id),)).fetchone()
+            if not old:
+                return False
+            conn.execute(
+                "UPDATE memos SET group_name = '' WHERE group_name = ? COLLATE NOCASE",
+                (old["name"],),
+            )
+            cur = conn.execute("DELETE FROM memo_groups WHERE id = ?", (int(group_id),))
+            return cur.rowcount > 0
+
+    def _fetch_stages_map(self, conn: sqlite3.Connection, memo_ids: list[int]) -> dict[int, list[dict]]:
+        if not memo_ids:
+            return {}
+        placeholders = ",".join("?" for _ in memo_ids)
+        rows = conn.execute(
+            f"""
+            SELECT * FROM memo_stages
+            WHERE memo_id IN ({placeholders})
+            ORDER BY sort_order ASC, id ASC
+            """,
+            tuple(memo_ids),
+        ).fetchall()
+        if not rows:
+            return {}
+        stage_ids = [int(r["id"]) for r in rows]
+        att_map = self._fetch_attachments_map(conn, "memo_stage", stage_ids)
+        res: dict[int, list[dict]] = {}
+        for r in rows:
+            d = dict(r)
+            d["attachments"] = att_map.get(d["id"], [])
+            res.setdefault(int(d["memo_id"]), []).append(d)
+        return res
+
+    def get_memo_stage_by_id(self, stage_id: int) -> Optional[dict]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM memo_stages WHERE id = ?", (int(stage_id),)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["attachments"] = self._fetch_attachments_map(conn, "memo_stage", [d["id"]]).get(d["id"], [])
+            return d
+
+    def update_memo_stage(self, stage_id: int, data: dict, tz: datetime.timezone) -> Optional[dict]:
+        now_str = self._now_iso(tz)
+        with self._lock, self._connect() as conn:
+            old = conn.execute("SELECT * FROM memo_stages WHERE id = ?", (int(stage_id),)).fetchone()
+            if not old:
+                return None
+            title = str(data.get("title", old["title"]) or "").strip()[:120]
+            content = str(data.get("content", old["content"]) or "").strip()
+            tags = str(data.get("tags", old["tags"]) or "").strip()
+            status = self._normalize_stage_status(data.get("status", old["status"]))
+            conn.execute(
+                """
+                UPDATE memo_stages
+                SET title = ?, content = ?, tags = ?, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (title, content, tags, status, now_str, int(stage_id)),
+            )
+            conn.execute("UPDATE memos SET updated_at = ? WHERE id = ?", (now_str, int(old["memo_id"])))
+            row = conn.execute("SELECT * FROM memo_stages WHERE id = ?", (int(stage_id),)).fetchone()
+            d = dict(row)
+            d["attachments"] = self._fetch_attachments_map(conn, "memo_stage", [d["id"]]).get(d["id"], [])
+            return d
+
+    def _sync_memo_stages(
+        self, conn: sqlite3.Connection, memo_id: int, raw_stages: list, now_str: str
+    ) -> list[str]:
+        """Synchronize stages for a memo while preserving existing stage IDs (and their attachments)."""
+        existing_rows = conn.execute(
+            "SELECT id FROM memo_stages WHERE memo_id = ?", (int(memo_id),)
+        ).fetchall()
+        existing_ids = {int(r["id"]) for r in existing_rows}
+        kept_ids: set[int] = set()
+
+        for idx, st in enumerate(raw_stages):
+            if not isinstance(st, dict):
+                continue
+            st_title = str(st.get("title") or "").strip()[:120] or f"阶段 {idx + 1}"
+            st_content = str(st.get("content") or "").strip()
+            st_tags = str(st.get("tags") or "").strip()
+            st_status = self._normalize_stage_status(st.get("status", "todo"))
+            raw_id = st.get("id")
+            st_id = int(raw_id) if raw_id is not None and str(raw_id).isdigit() else None
+
+            if st_id is not None and st_id in existing_ids and st_id not in kept_ids:
+                kept_ids.add(st_id)
+                conn.execute(
+                    """
+                    UPDATE memo_stages
+                    SET sort_order = ?, title = ?, content = ?, tags = ?, status = ?, updated_at = ?
+                    WHERE id = ? AND memo_id = ?
+                    """,
+                    (idx, st_title, st_content, st_tags, st_status, now_str, st_id, int(memo_id)),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO memo_stages (memo_id, sort_order, title, content, tags, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (int(memo_id), idx, st_title, st_content, st_tags, st_status, now_str, now_str),
+                )
+
+        removed_ids = list(existing_ids - kept_ids)
+        blobs_to_delete: list[str] = []
+        if removed_ids:
+            placeholders = ",".join("?" for _ in removed_ids)
+            att_rows = conn.execute(
+                f"SELECT storage_name FROM attachments WHERE owner_type = 'memo_stage' AND owner_id IN ({placeholders})",
+                tuple(removed_ids),
+            ).fetchall()
+            blobs_to_delete = [r["storage_name"] for r in att_rows]
+            conn.execute(
+                f"DELETE FROM attachments WHERE owner_type = 'memo_stage' AND owner_id IN ({placeholders})",
+                tuple(removed_ids),
+            )
+            conn.execute(
+                f"DELETE FROM memo_stages WHERE id IN ({placeholders})",
+                tuple(removed_ids),
+            )
+        return blobs_to_delete
+
     # ---------------- MEMOS ----------------
 
-    def list_memos(self, search: str = "") -> list[dict]:
+    def list_memos(self, search: str = "", group: str = "") -> list[dict]:
         q = (search or "").strip()
+        grp = (group or "").strip()
+        clauses = []
+        params: list = []
+
+        if grp == "__ungrouped__":
+            clauses.append("TRIM(m.group_name) = ''")
+        elif grp and grp != "all":
+            clauses.append("m.group_name = ? COLLATE NOCASE")
+            params.append(grp)
+
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                """(
+                    m.uid LIKE ? OR m.title LIKE ? OR m.content LIKE ? OR m.tags LIKE ? OR m.group_name LIKE ?
+                    OR EXISTS (
+                        SELECT 1 FROM memo_stages s
+                        WHERE s.memo_id = m.id
+                          AND (s.title LIKE ? OR s.content LIKE ? OR s.tags LIKE ?)
+                    )
+                )"""
+            )
+            params.extend([like] * 8)
+
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock, self._connect() as conn:
-            if q:
-                like = f"%{q}%"
-                rows = conn.execute(
-                    """
-                    SELECT * FROM memos
-                    WHERE uid LIKE ? OR title LIKE ? OR content LIKE ? OR tags LIKE ?
-                    ORDER BY pinned DESC, updated_at DESC, id DESC
-                    """,
-                    (like, like, like, like),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM memos ORDER BY pinned DESC, updated_at DESC, id DESC"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT m.* FROM memos m {where_sql} ORDER BY m.pinned DESC, m.updated_at DESC, m.id DESC",
+                tuple(params),
+            ).fetchall()
             items = [dict(r) for r in rows]
-            att_map = self._fetch_attachments_map(conn, "memo", [m["id"] for m in items])
+            memo_ids = [m["id"] for m in items]
+            att_map = self._fetch_attachments_map(conn, "memo", memo_ids)
+            stages_map = self._fetch_stages_map(conn, memo_ids)
             for m in items:
+                m["memo_type"] = m.get("memo_type") or "standard"
+                m["group_name"] = m.get("group_name") or ""
                 m["attachments"] = att_map.get(m["id"], [])
+                m["stages"] = stages_map.get(m["id"], [])
             return items
 
     def get_memo_by_id(self, memo_id: int) -> Optional[dict]:
@@ -556,7 +857,10 @@ class Database:
             if not row:
                 return None
             d = dict(row)
+            d["memo_type"] = d.get("memo_type") or "standard"
+            d["group_name"] = d.get("group_name") or ""
             d["attachments"] = self._fetch_attachments_map(conn, "memo", [d["id"]]).get(d["id"], [])
+            d["stages"] = self._fetch_stages_map(conn, [d["id"]]).get(d["id"], [])
             return d
 
     def get_memo_by_uid(self, uid: str) -> Optional[dict]:
@@ -568,7 +872,10 @@ class Database:
             if not row:
                 return None
             d = dict(row)
+            d["memo_type"] = d.get("memo_type") or "standard"
+            d["group_name"] = d.get("group_name") or ""
             d["attachments"] = self._fetch_attachments_map(conn, "memo", [d["id"]]).get(d["id"], [])
+            d["stages"] = self._fetch_stages_map(conn, [d["id"]]).get(d["id"], [])
             return d
 
     def search_memos_fuzzy(self, keyword: str, limit: int = 6) -> list[dict]:
@@ -579,12 +886,17 @@ class Database:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, uid, title, tags, updated_at FROM memos
-                WHERE uid LIKE ? OR title LIKE ? OR tags LIKE ?
-                ORDER BY pinned DESC, updated_at DESC
+                SELECT m.id, m.uid, m.title, m.tags, m.group_name, m.memo_type, m.updated_at
+                FROM memos m
+                WHERE m.uid LIKE ? OR m.title LIKE ? OR m.tags LIKE ? OR m.group_name LIKE ?
+                   OR EXISTS (
+                       SELECT 1 FROM memo_stages s
+                       WHERE s.memo_id = m.id AND (s.title LIKE ? OR s.tags LIKE ?)
+                   )
+                ORDER BY m.pinned DESC, m.updated_at DESC
                 LIMIT ?
                 """,
-                (like, like, like, limit),
+                (like, like, like, like, like, like, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -604,15 +916,41 @@ class Database:
         if any(ch.isspace() for ch in uid):
             raise ValueError("UID 中请勿包含空格（可使用字母、数字、中文、横线或下划线）")
 
+        memo_type = str(data.get("memo_type") or "standard").strip().lower()
+        if memo_type not in ("standard", "staged"):
+            memo_type = "standard"
+        group_name = self._normalize_group_name(data.get("group_name", ""))
         content = str(data.get("content") or "").strip()
-        if not content and not allow_empty_content and not data.get("has_attachments"):
-            raise ValueError("便签内容和附件不能同时为空")
+        raw_stages = data.get("stages") if isinstance(data.get("stages"), list) else []
+
+        if memo_type == "staged":
+            valid_stages = [
+                st for st in raw_stages
+                if isinstance(st, dict)
+                and (
+                    str(st.get("title") or "").strip()
+                    or str(st.get("content") or "").strip()
+                    or str(st.get("tags") or "").strip()
+                    or st.get("has_attachments")
+                )
+            ]
+            if not valid_stages:
+                raise ValueError("多阶段便签至少需要包含 1 个有标题、内容或附件的阶段")
+        else:
+            valid_stages = []
+            if not content and not allow_empty_content and not data.get("has_attachments"):
+                raise ValueError("便签内容和附件不能同时为空")
 
         title = str(data.get("title") or "").strip()
         if not title:
             if content:
                 first_line = content.splitlines()[0].strip()
                 title = first_line[:32] + ("…" if len(first_line) > 32 else "")
+            elif memo_type == "staged" and valid_stages:
+                st0_title = str(valid_stages[0].get("title") or "").strip()
+                st0_content = str(valid_stages[0].get("content") or "").strip()
+                seed = st0_title or (st0_content.splitlines()[0].strip() if st0_content else "")
+                title = (seed[:32] + ("…" if len(seed) > 32 else "")) if seed else f"多阶段便签 ({uid})"
             else:
                 title = f"附件便签 ({uid})"
 
@@ -624,20 +962,26 @@ class Database:
             existing = conn.execute("SELECT id FROM memos WHERE uid = ? COLLATE NOCASE", (uid,)).fetchone()
             if existing:
                 raise ValueError(f"UID '{uid}' 已存在，请更换其他唯一 UID")
+            if group_name:
+                self._ensure_memo_group_exists(conn, group_name, now_str)
             cur = conn.execute(
                 """
-                INSERT INTO memos (uid, title, content, tags, pinned, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO memos (uid, title, content, tags, pinned, memo_type, group_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (uid, title, content, tags, pinned, now_str, now_str),
+                (uid, title, content, tags, pinned, memo_type, group_name, now_str, now_str),
             )
-            memo_id = cur.lastrowid
+            memo_id = int(cur.lastrowid)
+            if memo_type == "staged":
+                self._sync_memo_stages(conn, memo_id, valid_stages, now_str)
             row = conn.execute("SELECT * FROM memos WHERE id = ?", (memo_id,)).fetchone()
             d = dict(row)
             d["attachments"] = []
+            d["stages"] = self._fetch_stages_map(conn, [memo_id]).get(memo_id, [])
             return d
 
     def update_memo(self, memo_id: int, data: dict, tz: datetime.timezone) -> dict:
+        blobs_to_delete: list[str] = []
         with self._lock, self._connect() as conn:
             old = conn.execute("SELECT * FROM memos WHERE id = ?", (memo_id,)).fetchone()
             if not old:
@@ -655,38 +999,100 @@ class Database:
             if dup:
                 raise ValueError(f"UID '{uid}' 已被其他便签占用")
 
-            content = str(data.get("content", old["content"])).strip()
-            existing_att_cnt = conn.execute(
-                "SELECT COUNT(*) AS c FROM attachments WHERE owner_type = 'memo' AND owner_id = ?",
-                (memo_id,),
-            ).fetchone()["c"]
-            if not content and existing_att_cnt == 0 and not data.get("has_attachments"):
-                raise ValueError("便签内容和附件不能同时为空")
+            old_type = old["memo_type"] or "standard"
+            memo_type = str(data.get("memo_type", old_type) or "standard").strip().lower()
+            if memo_type not in ("standard", "staged"):
+                memo_type = "standard"
 
-            title = str(data.get("title", old["title"])).strip()
+            group_name = self._normalize_group_name(
+                data["group_name"] if "group_name" in data else (old["group_name"] or "")
+            )
+            content = str(data.get("content", old["content"]) or "").strip()
+            stages_provided = "stages" in data and isinstance(data.get("stages"), list)
+
+            if memo_type == "staged":
+                if stages_provided:
+                    raw_stages = data.get("stages") or []
+                    existing_stage_att_ids = {
+                        int(r["owner_id"])
+                        for r in conn.execute(
+                            """
+                            SELECT a.owner_id FROM attachments a
+                            JOIN memo_stages s ON s.id = a.owner_id
+                            WHERE a.owner_type = 'memo_stage' AND s.memo_id = ?
+                            """,
+                            (memo_id,),
+                        ).fetchall()
+                    }
+                    valid_stages = [
+                        st for st in raw_stages
+                        if isinstance(st, dict)
+                        and (
+                            str(st.get("title") or "").strip()
+                            or str(st.get("content") or "").strip()
+                            or str(st.get("tags") or "").strip()
+                            or st.get("has_attachments")
+                            or (st.get("id") is not None and str(st.get("id")).isdigit() and int(st.get("id")) in existing_stage_att_ids)
+                        )
+                    ]
+                    if not valid_stages:
+                        raise ValueError("多阶段便签至少需要包含 1 个有效阶段")
+                else:
+                    existing_st_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM memo_stages WHERE memo_id = ?", (memo_id,)
+                    ).fetchone()[0]
+                    if existing_st_cnt == 0:
+                        raise ValueError("多阶段便签至少需要包含 1 个有效阶段")
+                    valid_stages = None
+            else:
+                valid_stages = [] if stages_provided else None
+                existing_att_cnt = conn.execute(
+                    "SELECT COUNT(*) AS c FROM attachments WHERE owner_type = 'memo' AND owner_id = ?",
+                    (memo_id,),
+                ).fetchone()["c"]
+                if not content and existing_att_cnt == 0 and not data.get("has_attachments"):
+                    raise ValueError("便签内容和附件不能同时为空")
+
+            title = str(data.get("title", old["title"]) or "").strip()
             if not title:
                 if content:
                     first_line = content.splitlines()[0].strip()
                     title = first_line[:32] + ("…" if len(first_line) > 32 else "")
+                elif memo_type == "staged" and valid_stages:
+                    seed = str(valid_stages[0].get("title") or valid_stages[0].get("content") or "").strip()
+                    title = (seed.splitlines()[0][:32] + ("…" if len(seed.splitlines()[0]) > 32 else "")) if seed else f"多阶段便签 ({uid})"
                 else:
                     title = f"附件便签 ({uid})"
 
-            tags = str(data.get("tags", old["tags"])).strip()
+            tags = str(data.get("tags", old["tags"]) or "").strip()
             pinned = 1 if data.get("pinned", old["pinned"]) else 0
             now_str = self._now_iso(tz)
+
+            if group_name:
+                self._ensure_memo_group_exists(conn, group_name, now_str)
 
             conn.execute(
                 """
                 UPDATE memos
-                SET uid = ?, title = ?, content = ?, tags = ?, pinned = ?, updated_at = ?
+                SET uid = ?, title = ?, content = ?, tags = ?, pinned = ?,
+                    memo_type = ?, group_name = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (uid, title, content, tags, pinned, now_str, memo_id),
+                (uid, title, content, tags, pinned, memo_type, group_name, now_str, memo_id),
             )
+            if memo_type == "staged" and valid_stages is not None:
+                blobs_to_delete.extend(self._sync_memo_stages(conn, memo_id, valid_stages, now_str))
+            elif memo_type == "standard" and (old_type == "staged" or stages_provided):
+                blobs_to_delete.extend(self._sync_memo_stages(conn, memo_id, [], now_str))
+
             row = conn.execute("SELECT * FROM memos WHERE id = ?", (memo_id,)).fetchone()
             d = dict(row)
             d["attachments"] = self._fetch_attachments_map(conn, "memo", [memo_id]).get(memo_id, [])
-            return d
+            d["stages"] = self._fetch_stages_map(conn, [memo_id]).get(memo_id, [])
+
+        for blob_name in blobs_to_delete:
+            vault.delete_blob(blob_name)
+        return d
 
     def upsert_memo_by_uid(self, uid: str, content: str, tz: datetime.timezone, title: str = "") -> tuple[dict, bool]:
         """Used by Telegram /add command to quickly add or update a memo."""
@@ -702,16 +1108,36 @@ class Database:
         return created, True
 
     def delete_memo(self, memo_id: int) -> bool:
+        blobs: list[str] = []
         with self._lock, self._connect() as conn:
             atts = conn.execute(
                 "SELECT storage_name FROM attachments WHERE owner_type = 'memo' AND owner_id = ?",
                 (memo_id,),
             ).fetchall()
+            stage_atts = conn.execute(
+                """
+                SELECT a.storage_name FROM attachments a
+                JOIN memo_stages s ON s.id = a.owner_id
+                WHERE a.owner_type = 'memo_stage' AND s.memo_id = ?
+                """,
+                (memo_id,),
+            ).fetchall()
+            blobs = [a["storage_name"] for a in atts] + [a["storage_name"] for a in stage_atts]
+
             conn.execute("DELETE FROM attachments WHERE owner_type = 'memo' AND owner_id = ?", (memo_id,))
+            conn.execute(
+                """
+                DELETE FROM attachments
+                WHERE owner_type = 'memo_stage'
+                  AND owner_id IN (SELECT id FROM memo_stages WHERE memo_id = ?)
+                """,
+                (memo_id,),
+            )
             cur = conn.execute("DELETE FROM memos WHERE id = ?", (memo_id,))
-            for a in atts:
-                vault.delete_blob(a["storage_name"])
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        for b in blobs:
+            vault.delete_blob(b)
+        return deleted
 
     # ---------------- REAL-TIME TRANSFERS (PHONE <-> PC) ----------------
 
@@ -819,6 +1245,7 @@ class Database:
                 "title": title,
                 "content": tr["content"],
                 "tags": str(opts.get("tags") or "极速互传").strip(),
+                "group_name": self._normalize_group_name(opts.get("group_name", "")),
                 "pinned": bool(opts.get("pinned", False)),
                 "has_attachments": bool(raw_atts),
             },
@@ -1998,8 +2425,9 @@ class Database:
             ]
         payload = {
             "app": "tele-memo-hub",
-            "version": "2.0",
+            "version": "2.1",
             "exported_at": self._now_iso(tz),
+            "memo_groups": self.list_memo_groups(),
             "memos": self.list_memos(),
             "events": self.list_events(),
             "savings_fx": self.get_fx_settings(),
@@ -2049,20 +2477,57 @@ class Database:
         with self._lock, self._connect() as conn:
             if mode == "replace":
                 conn.execute("DELETE FROM memos")
+                conn.execute("DELETE FROM memo_groups")
                 conn.execute("DELETE FROM events")
                 if has_savings_in_payload:
                     conn.execute("DELETE FROM savings_records")
                     conn.execute("DELETE FROM savings_goals")
                     conn.execute("DELETE FROM savings_accounts")
 
+            raw_groups = payload.get("memo_groups") or []
+            if isinstance(raw_groups, list):
+                for idx_g, g in enumerate(raw_groups):
+                    if not isinstance(g, dict):
+                        continue
+                    g_name = self._normalize_group_name(g.get("name", ""))
+                    if not g_name:
+                        continue
+                    g_icon = self._normalize_group_icon(g.get("icon", "📁"))
+                    g_order = int(g.get("sort_order") or (idx_g + 1))
+                    g_cat = str(g.get("created_at") or now_str)
+                    exists_g = conn.execute(
+                        "SELECT id FROM memo_groups WHERE name = ? COLLATE NOCASE", (g_name,)
+                    ).fetchone()
+                    if not exists_g:
+                        conn.execute(
+                            "INSERT INTO memo_groups (name, icon, sort_order, created_at) VALUES (?, ?, ?, ?)",
+                            (g_name, g_icon, g_order, g_cat),
+                        )
+
             for m in memos:
                 if not isinstance(m, dict):
                     continue
                 uid = str(m.get("uid") or "").strip()
                 content = str(m.get("content") or "").strip()
-                if not uid or not content:
+                memo_type = str(m.get("memo_type") or "standard").strip().lower()
+                if memo_type not in ("standard", "staged"):
+                    memo_type = "standard"
+                stages_in = m.get("stages") if isinstance(m.get("stages"), list) else []
+                if not uid:
                     continue
-                title = str(m.get("title") or "").strip() or content.splitlines()[0][:32]
+                if memo_type == "standard" and not content and not stages_in:
+                    continue
+                if memo_type == "staged" and not stages_in and not content:
+                    continue
+                group_name = self._normalize_group_name(m.get("group_name", ""))
+                if group_name:
+                    self._ensure_memo_group_exists(conn, group_name, now_str)
+                fallback_title = (
+                    content.splitlines()[0][:32]
+                    if content
+                    else (str(stages_in[0].get("title") or "").strip()[:32] if stages_in else f"便签 ({uid})")
+                )
+                title = str(m.get("title") or "").strip() or fallback_title or uid
                 tags = str(m.get("tags") or "").strip()
                 pinned = 1 if m.get("pinned") else 0
                 c_at = str(m.get("created_at") or now_str)
@@ -2072,21 +2537,44 @@ class Database:
                     "SELECT id FROM memos WHERE uid = ? COLLATE NOCASE", (uid,)
                 ).fetchone()
                 if existing:
+                    target_memo_id = int(existing["id"])
                     conn.execute(
                         """
-                        UPDATE memos SET uid = ?, title = ?, content = ?, tags = ?, pinned = ?, updated_at = ?
+                        UPDATE memos
+                        SET uid = ?, title = ?, content = ?, tags = ?, pinned = ?,
+                            memo_type = ?, group_name = ?, updated_at = ?
                         WHERE id = ?
                         """,
-                        (uid, title, content, tags, pinned, u_at, existing["id"]),
+                        (uid, title, content, tags, pinned, memo_type, group_name, u_at, target_memo_id),
                     )
                 else:
-                    conn.execute(
+                    cur = conn.execute(
                         """
-                        INSERT INTO memos (uid, title, content, tags, pinned, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO memos (uid, title, content, tags, pinned, memo_type, group_name, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (uid, title, content, tags, pinned, c_at, u_at),
+                        (uid, title, content, tags, pinned, memo_type, group_name, c_at, u_at),
                     )
+                    target_memo_id = int(cur.lastrowid)
+
+                if memo_type == "staged" and stages_in:
+                    conn.execute("DELETE FROM memo_stages WHERE memo_id = ?", (target_memo_id,))
+                    for s_idx, st in enumerate(stages_in):
+                        if not isinstance(st, dict):
+                            continue
+                        st_title = str(st.get("title") or "").strip()[:120] or f"阶段 {s_idx + 1}"
+                        st_content = str(st.get("content") or "").strip()
+                        st_tags = str(st.get("tags") or "").strip()
+                        st_status = self._normalize_stage_status(st.get("status", "todo"))
+                        st_c = str(st.get("created_at") or c_at)
+                        st_u = str(st.get("updated_at") or u_at)
+                        conn.execute(
+                            """
+                            INSERT INTO memo_stages (memo_id, sort_order, title, content, tags, status, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (target_memo_id, s_idx, st_title, st_content, st_tags, st_status, st_c, st_u),
+                        )
                 memo_count += 1
 
             for e in events:

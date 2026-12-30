@@ -83,14 +83,19 @@
   <main class="container main-content">
     <!-- ==================== TAB 1: 随身便签 ==================== -->
     <section id="tab-memos" class="tab-panel active">
+      <!-- 便签自定义分组快捷切换栏 -->
+      <div class="cat-tabs-bar memo-group-bar" id="memo-group-bar"></div>
+
       <!-- 顶部简洁操作栏 -->
       <div class="toolbar memo-toolbar">
         <div class="search-box">
           <span class="search-icon">🔍</span>
-          <input type="search" id="memo-search" placeholder="搜索便签 UID、标题、标签或内容..." />
+          <input type="search" id="memo-search" placeholder="搜索便签 UID、标题、分组、标签或任意阶段内容..." />
         </div>
         <div class="toolbar-right">
           <span class="toolbar-meta" id="memo-count-label">共 0 条便签</span>
+          <button type="button" id="btn-manage-memo-groups" class="btn btn-outline btn-sm">📂 管理分组</button>
+          <button type="button" id="btn-new-staged-memo" class="btn btn-outline btn-sm">🗂️ 多阶段便签</button>
           <button type="button" id="btn-new-memo" class="btn btn-primary">➕ 新建便签</button>
         </div>
       </div>
@@ -177,10 +182,16 @@
 
           <!-- 勾选「同时存入随身便签」时展开的紧凑配置 -->
           <div id="tr-memo-opts" class="tr-memo-opts hidden">
-            <div class="form-row three-col">
+            <div class="form-row four-col">
               <div class="form-group" style="margin-bottom:0;">
                 <label for="tr-memo-uid">自定义 UID <span class="opt">(留空自动生成)</span></label>
                 <input type="text" id="tr-memo-uid" placeholder="如: pic1 / code" autocomplete="off" />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label for="tr-memo-group">所属分组 <span class="opt">(选填)</span></label>
+                <select id="tr-memo-group">
+                  <option value="">未分组</option>
+                </select>
               </div>
               <div class="form-group" style="margin-bottom:0;">
                 <label for="tr-memo-title">便签标题 <span class="opt">(选填)</span></label>
@@ -474,23 +485,45 @@
 
   <!-- ==================== 新建/编辑便签弹窗 ==================== -->
   <div id="memo-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
+    <div class="modal-card memo-modal-card">
       <div class="modal-header">
         <div>
           <h2 id="memo-form-title">✍️ 新建随身便签</h2>
-          <span class="opt">向 Telegram 机器人直接发送 UID 即可随时取回内容</span>
+          <span class="opt">向 Telegram 机器人直接发送 UID 即可随时取回全部文字、阶段与附件</span>
         </div>
         <button type="button" class="icon-btn" data-close-modal="memo-modal" aria-label="关闭">✕</button>
       </div>
       <form id="memo-form">
         <input type="hidden" id="memo-edit-id" value="" />
+
+        <!-- 便签类型切换：普通便签 / 多阶段便签 -->
+        <div class="memo-type-switcher" id="memo-type-switcher" role="group" aria-label="便签类型">
+          <button type="button" class="type-seg-btn active" data-memo-type="standard">📝 普通便签</button>
+          <button type="button" class="type-seg-btn" data-memo-type="staged">🗂️ 多阶段便签（自由分阶段）</button>
+        </div>
+
         <div class="form-row two-col">
           <div class="form-group">
             <label for="memo-uid">唯一 UID <span class="req">*</span></label>
             <div class="input-with-action">
-              <input type="text" id="memo-uid" placeholder="如: wifi / nuyek / bank" required autocomplete="off" />
+              <input type="text" id="memo-uid" placeholder="如: wifi / nuyek / project1" required autocomplete="off" />
               <button type="button" id="btn-random-uid" class="mini-action-btn" title="随机生成简短 UID">🎲 随机</button>
             </div>
+          </div>
+          <div class="form-group">
+            <label for="memo-group-select">所属分组 <span class="opt">(自定义分组)</span></label>
+            <select id="memo-group-select">
+              <option value="">📂 未分组</option>
+              <option value="__custom__">➕ 新建自定义分组...</option>
+            </select>
+            <input type="text" id="memo-group-custom" class="hidden" style="margin-top: 6px;" maxlength="32" placeholder="输入新分组名称，如: 服务器 / 学习项目 / 账号" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="form-row two-col">
+          <div class="form-group">
+            <label for="memo-title">便签标题 <span class="opt">(选填，留空自动提取)</span></label>
+            <input type="text" id="memo-title" placeholder="例如: 家里路由器与宽带账号 / VPS 迁移计划" autocomplete="off" />
           </div>
           <div class="form-group">
             <label for="memo-tags">分类标签 <span class="opt">(选填，逗号分隔)</span></label>
@@ -499,17 +532,25 @@
         </div>
 
         <div class="form-group">
-          <label for="memo-title">便签标题 <span class="opt">(选填，留空自动取首行)</span></label>
-          <input type="text" id="memo-title" placeholder="例如: 家里路由器与宽带账号" autocomplete="off" />
-        </div>
-
-        <div class="form-group">
-          <label for="memo-content">便签内容 <span class="opt">(有图片/文件附件时可留空 · Ctrl+Enter 快捷保存 · 支持 Ctrl+V 粘贴截图)</span></label>
+          <label for="memo-content" id="memo-content-label">便签内容 <span class="opt">(有图片/文件附件时可留空 · Ctrl+Enter 快捷保存 · 支持 Ctrl+V 粘贴截图)</span></label>
           <textarea id="memo-content" rows="5" placeholder="写下容易忘的账号、地址、命令、备忘信息，或直接粘贴截图..."></textarea>
         </div>
 
-        <div class="form-group">
-          <label>图片与文件附件 <span class="opt">(服务端落盘加密存储 · Telegram 发送 UID 同步下发)</span></label>
+        <!-- 多阶段便签：自由划分多个阶段 -->
+        <div id="memo-stages-section" class="stages-section hidden">
+          <div class="stages-section-head">
+            <div>
+              <span class="stages-section-title">🗂️ 便签阶段列表</span>
+              <span class="opt">每个阶段都支持独立文字、标签、状态与图片/文件附件（支持 Ctrl+V 粘贴截图到当前聚焦阶段）</span>
+            </div>
+            <button type="button" id="btn-add-stage" class="btn btn-outline btn-sm">➕ 添加阶段</button>
+          </div>
+          <input type="file" id="memo-stage-file-input" multiple class="hidden" />
+          <div id="memo-stages-list" class="stages-editor-list"></div>
+        </div>
+
+        <div class="form-group" id="memo-att-section">
+          <label id="memo-att-label">图片与文件附件 <span class="opt">(服务端落盘加密存储 · Telegram 发送 UID 同步下发)</span></label>
           <div id="memo-att-existing" class="memo-edit-atts hidden"></div>
           <div id="memo-att-dropzone" class="upload-dropzone compact" tabindex="0">
             <input type="file" id="memo-att-input" multiple class="hidden" />
@@ -531,6 +572,44 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ==================== 管理便签自定义分组弹窗 ==================== -->
+  <div id="memo-groups-modal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 520px;">
+      <div class="modal-header">
+        <div>
+          <h2>📂 管理便签自定义分组</h2>
+          <span class="opt">删除分组不会删除便签，原分组下的便签会自动移至「未分组」</span>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="memo-groups-modal" aria-label="关闭">✕</button>
+      </div>
+
+      <form id="memo-group-create-form" class="memo-group-create-row">
+        <select id="new-memo-group-icon" class="group-icon-select" title="选择分组图标">
+          <option value="📁">📁</option>
+          <option value="🖥️">🖥️</option>
+          <option value="🔐">🔐</option>
+          <option value="🚀">🚀</option>
+          <option value="📚">📚</option>
+          <option value="💼">💼</option>
+          <option value="🏠">🏠</option>
+          <option value="🛠️">🛠️</option>
+          <option value="🎯">🎯</option>
+          <option value="💡">💡</option>
+          <option value="✈️">✈️</option>
+          <option value="📌">📌</option>
+        </select>
+        <input type="text" id="new-memo-group-name" maxlength="32" placeholder="输入新分组名称，如: VPS服务器 / 项目记录" required autocomplete="off" />
+        <button type="submit" class="btn btn-primary btn-sm">➕ 新增</button>
+      </form>
+
+      <div id="memo-groups-manage-list" class="memo-groups-manage-list"></div>
+
+      <div class="modal-footer" style="justify-content: flex-end; margin-top: 14px;">
+        <button type="button" class="btn btn-ghost" data-close-modal="memo-groups-modal">完成</button>
+      </div>
     </div>
   </div>
 
@@ -1065,6 +1144,12 @@
         <div class="form-group">
           <label for="promote-uid">便签唯一 UID <span class="opt">(留空自动生成简短 UID)</span></label>
           <input type="text" id="promote-uid" placeholder="如: pic01 / invoice" autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label for="promote-group">所属分组 <span class="opt">(选填)</span></label>
+          <select id="promote-group">
+            <option value="">未分组</option>
+          </select>
         </div>
         <div class="form-group">
           <label for="promote-title">便签标题 <span class="opt">(选填)</span></label>

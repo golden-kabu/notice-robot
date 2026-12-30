@@ -375,9 +375,21 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "records": records})
                 return
 
+            if path == "/api/memo-groups":
+                self._send_json(200, {"ok": True, "groups": db.list_memo_groups()})
+                return
+
             if path == "/api/memos":
                 q = (qs.get("q") or [""])[0]
-                self._send_json(200, {"ok": True, "memos": db.list_memos(search=q)})
+                grp = (qs.get("group") or [""])[0]
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "memos": db.list_memos(search=q, group=grp),
+                        "groups": db.list_memo_groups(),
+                    },
+                )
                 return
 
             if path == "/api/events":
@@ -450,12 +462,15 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 tz = config.get_timezone()
                 owner_type = (qs.get("owner_type") or [""])[0].strip()
                 owner_id_str = (qs.get("owner_id") or [""])[0].strip()
-                if owner_type not in ("memo", "transfer") or not owner_id_str.isdigit():
+                if owner_type not in ("memo", "transfer", "memo_stage") or not owner_id_str.isdigit():
                     self._send_json(400, {"ok": False, "error": "缺少有效的附件归属参数 (owner_type/owner_id)"})
                     return
                 owner_id = int(owner_id_str)
                 if owner_type == "memo" and not db.get_memo_by_id(owner_id):
                     self._send_json(404, {"ok": False, "error": "目标便签不存在"})
+                    return
+                if owner_type == "memo_stage" and not db.get_memo_stage_by_id(owner_id):
+                    self._send_json(404, {"ok": False, "error": "目标便签阶段不存在"})
                     return
                 if owner_type == "transfer" and not db.get_transfer(owner_id):
                     self._send_json(404, {"ok": False, "error": "目标传输记录不存在"})
@@ -596,10 +611,20 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "burned": deleted})
                 return
 
+            # Create Memo Group
+            if path == "/api/memo-groups":
+                grp = db.create_memo_group(
+                    name=body.get("name", ""),
+                    icon=body.get("icon", "📁"),
+                    tz=tz,
+                )
+                self._send_json(201, {"ok": True, "group": grp, "groups": db.list_memo_groups()})
+                return
+
             # Create Memo
             if path == "/api/memos":
                 memo = db.create_memo(body, tz=tz)
-                self._send_json(201, {"ok": True, "memo": memo})
+                self._send_json(201, {"ok": True, "memo": memo, "groups": db.list_memo_groups()})
                 return
 
             # Push Memo to Telegram (including images & files)
@@ -836,10 +861,29 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": deleted})
                 return
 
+            m_mgrp = re.fullmatch(r"/api/memo-groups/(\d+)", path)
+            if m_mgrp:
+                grp = db.update_memo_group(
+                    int(m_mgrp.group(1)),
+                    name=body.get("name", ""),
+                    icon=body.get("icon"),
+                )
+                self._send_json(200, {"ok": True, "group": grp, "groups": db.list_memo_groups()})
+                return
+
+            m_mstage = re.fullmatch(r"/api/memo-stages/(\d+)", path)
+            if m_mstage:
+                stage = db.update_memo_stage(int(m_mstage.group(1)), body, tz=tz)
+                if not stage:
+                    self._send_json(404, {"ok": False, "error": "便签阶段不存在"})
+                    return
+                self._send_json(200, {"ok": True, "stage": stage})
+                return
+
             m_memo = re.fullmatch(r"/api/memos/(\d+)", path)
             if m_memo:
                 memo = db.update_memo(int(m_memo.group(1)), body, tz=tz)
-                self._send_json(200, {"ok": True, "memo": memo})
+                self._send_json(200, {"ok": True, "memo": memo, "groups": db.list_memo_groups()})
                 return
 
             m_ev = re.fullmatch(r"/api/events/(\d+)", path)
@@ -899,10 +943,16 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": deleted})
                 return
 
+            m_mgrp = re.fullmatch(r"/api/memo-groups/(\d+)", path)
+            if m_mgrp:
+                deleted = db.delete_memo_group(int(m_mgrp.group(1)))
+                self._send_json(200, {"ok": deleted, "groups": db.list_memo_groups()})
+                return
+
             m_memo = re.fullmatch(r"/api/memos/(\d+)", path)
             if m_memo:
                 deleted = db.delete_memo(int(m_memo.group(1)))
-                self._send_json(200, {"ok": deleted})
+                self._send_json(200, {"ok": deleted, "groups": db.list_memo_groups()})
                 return
 
             m_ev = re.fullmatch(r"/api/events/(\d+)", path)

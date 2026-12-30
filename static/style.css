@@ -2139,11 +2139,389 @@ textarea:focus {
   object-fit: contain;
 }
 
+/* ==================== MULTI-STAGE MEMOS & CUSTOM GROUPS ==================== */
+.memo-group-bar {
+  margin-bottom: 12px;
+}
+
+.four-col {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+
+.memo-modal-card {
+  max-width: 740px;
+}
+
+.memo-type-switcher {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+
+.type-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding: 8px 12px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.type-seg-btn:hover {
+  color: var(--text);
+}
+
+.type-seg-btn.active {
+  background: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+}
+
+.memo-group-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.memo-group-badge:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.memo-card.staged-card {
+  grid-column: span 1;
+}
+
+.memo-overview {
+  max-height: 92px;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+/* Stage Timeline on Memo Card */
+.stage-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 11px;
+}
+
+.stage-card-item {
+  border: 1px solid var(--border);
+  border-left: 3.5px solid var(--primary);
+  border-radius: 10px;
+  background: var(--surface-alt);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stage-card-item.status-todo {
+  border-left-color: var(--text-muted);
+}
+
+.stage-card-item.status-doing {
+  border-left-color: var(--primary);
+}
+
+.stage-card-item.status-done {
+  border-left-color: #10b981;
+}
+
+.stage-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stage-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.stage-status-btn {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 2px;
+  border-radius: 6px;
+  transition: transform 0.12s;
+  flex-shrink: 0;
+}
+
+.stage-status-btn:hover {
+  transform: scale(1.16);
+  background: var(--primary-soft);
+}
+
+.stage-num-pill {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.stage-card-item.status-done .stage-num-pill {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.stage-card-title {
+  font-size: 0.89rem;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.stage-card-item.status-done .stage-card-title {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+
+.stage-copy-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.78rem;
+  padding: 2px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.stage-copy-btn:hover {
+  background: var(--surface);
+  color: var(--primary);
+}
+
+.stage-card-body {
+  font-size: 0.86rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+  padding-left: 2px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.stage-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.stage-expand-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+/* Stage Editor inside Memo Modal */
+.stages-section {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+  padding: 13px;
+  margin-bottom: 14px;
+}
+
+.stages-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.stages-section-title {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text);
+  margin-right: 6px;
+}
+
+.stages-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.stage-editor-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.stage-editor-item:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.1);
+}
+
+.stage-editor-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stage-editor-head input[data-st-field="title"] {
+  flex: 1;
+  min-width: 160px;
+  padding: 7px 10px;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.stage-editor-head select[data-st-field="status"] {
+  width: auto;
+  min-width: 108px;
+  padding: 7px 9px;
+  font-size: 0.82rem;
+}
+
+.stage-editor-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stage-editor-item textarea[data-st-field="content"] {
+  min-height: 70px;
+  font-size: 0.87rem;
+}
+
+.stage-editor-subrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stage-editor-subrow input[data-st-field="tags"] {
+  flex: 1;
+  min-width: 160px;
+  padding: 6px 10px;
+  font-size: 0.82rem;
+}
+
+.stage-dropzone {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--surface-alt);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.stage-dropzone:hover,
+.stage-dropzone.dragover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+/* Custom Group Manager Modal */
+.memo-group-create-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.group-icon-select {
+  width: 68px !important;
+  flex-shrink: 0;
+  text-align: center;
+  padding: 8px 4px !important;
+}
+
+.memo-groups-manage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.memo-group-manage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.memo-group-manage-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.memo-group-manage-name {
+  font-weight: 600;
+  font-size: 0.9rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.memo-group-edit-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
 /* Responsive */
 @media (max-width: 860px) {
   .memo-top-row,
   .two-col,
   .three-col,
+  .four-col,
   .settings-grid,
   .mode-tabs,
   .savings-mid-grid {
