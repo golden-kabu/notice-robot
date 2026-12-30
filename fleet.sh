@@ -48,15 +48,13 @@ sync_repo_code() {
   chmod 0711 "$FLEET_DATA_ROOT"
 
   # 同步只读运行源码到 /opt/bot-fleet/src（排除本地 .env / data / .git）
-  rm -rf "${FLEET_SRC_DIR}/core" "${FLEET_SRC_DIR}/static" "${FLEET_SRC_DIR}/nodeseek_relay" "${FLEET_SRC_DIR}/vps_probe" "${FLEET_SRC_DIR}/friend_monitor"
+  rm -rf "${FLEET_SRC_DIR}/core" "${FLEET_SRC_DIR}/static" "${FLEET_SRC_DIR}/nodeseek_relay" "${FLEET_SRC_DIR}/vps_probe"
   cp -r "${REPO_DIR}/core" "${FLEET_SRC_DIR}/core"
   cp -r "${REPO_DIR}/static" "${FLEET_SRC_DIR}/static"
   cp -r "${REPO_DIR}/nodeseek_relay" "${FLEET_SRC_DIR}/nodeseek_relay"
   cp -r "${REPO_DIR}/vps_probe" "${FLEET_SRC_DIR}/vps_probe"
-  cp -r "${REPO_DIR}/friend_monitor" "${FLEET_SRC_DIR}/friend_monitor"
   rm -rf "${FLEET_SRC_DIR}/nodeseek_relay/data" "${FLEET_SRC_DIR}/nodeseek_relay/.env"
   rm -rf "${FLEET_SRC_DIR}/vps_probe/data" "${FLEET_SRC_DIR}/vps_probe/.env"
-  rm -rf "${FLEET_SRC_DIR}/friend_monitor/data" "${FLEET_SRC_DIR}/friend_monitor/.env"
   cp "${REPO_DIR}/app.py" "${FLEET_SRC_DIR}/app.py"
   cp "${REPO_DIR}/.env.example" "${FLEET_SRC_DIR}/.env.example"
 
@@ -400,99 +398,6 @@ EOF
   echo "============================================================"
 }
 
-cmd_deploy_friendguard() {
-  ensure_python
-  sync_repo_code
-  create_isolated_user_and_dir "friendguard"
-
-  local data_dir="${FLEET_DATA_ROOT}/friendguard"
-  local env_file="${data_dir}/.env"
-  local sys_user="bot_friendguard"
-  local shown_pwd=""
-
-  if [ ! -f "$env_file" ]; then
-    echo "🛡️ 配置 FriendGuard 好友代理流量与在线时长监控面板"
-    ADMIN_USERNAME="${ADMIN_USERNAME:-admin}"
-    if [ -z "$ADMIN_PASSWORD" ]; then
-      if [ -t 0 ]; then
-        read -r -p "请设置管理员登录密码 (回车则自动生成随机强密码): " ADMIN_PASSWORD
-      fi
-      if [ -z "$ADMIN_PASSWORD" ]; then
-        ADMIN_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')
-      fi
-    fi
-    shown_pwd="$ADMIN_PASSWORD"
-    if [ -z "$AGENT_TOKEN" ]; then
-      AGENT_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
-    fi
-    PORT="${PORT:-8082}"
-    NODE_ID="${NODE_ID:-DMIT-LAX-ProTiny}"
-    NODE_IP="${NODE_IP:-179.253.229.194}"
-    TZ_OFFSET="${TZ_OFFSET:-8}"
-
-    cat >"$env_file" <<EOF
-HOST=0.0.0.0
-PORT=${PORT}
-ADMIN_USERNAME=${ADMIN_USERNAME}
-ADMIN_PASSWORD=${ADMIN_PASSWORD}
-AGENT_TOKEN=${AGENT_TOKEN}
-NODE_ID=${NODE_ID}
-NODE_IP=${NODE_IP}
-LANDING_NOTE=LA ISP (Gemini App / Muse App 专线)
-RATE_LIMIT_TEXT=~32 Mbps
-TZ_OFFSET=${TZ_OFFSET}
-PUBLIC_URL=${PUBLIC_URL:-}
-EOF
-  else
-    [ -n "$PORT" ] && sed -i "s|^PORT=.*|PORT=${PORT}|" "$env_file"
-    [ -n "$PUBLIC_URL" ] && sed -i "s|^PUBLIC_URL=.*|PUBLIC_URL=${PUBLIC_URL}|" "$env_file"
-    [ -n "$NODE_ID" ] && sed -i "s|^NODE_ID=.*|NODE_ID=${NODE_ID}|" "$env_file"
-    [ -n "$NODE_IP" ] && sed -i "s|^NODE_IP=.*|NODE_IP=${NODE_IP}|" "$env_file"
-  fi
-
-  chown -R "${sys_user}:${sys_user}" "$data_dir"
-  chmod 0600 "$env_file"
-
-  local py_bin
-  py_bin="$(command -v python3)"
-  write_sandbox_service \
-    "friendguard" \
-    "FriendGuard Proxy Traffic & Online Duration Monitor" \
-    "${FLEET_SRC_DIR}" \
-    "${py_bin} ${FLEET_SRC_DIR}/friend_monitor/app.py" \
-    "64M" \
-    "96M"
-
-  # 等待 1 秒让服务完成首次 .env 密码哈希升级
-  sleep 1
-
-  local port_val
-  port_val=$(grep -E '^PORT=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "8082")
-  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-    ufw allow "${port_val}/tcp" >/dev/null 2>&1 || true
-  fi
-
-  local ip_val
-  ip_val=$(curl -4 -fsS --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')
-  local pub_val
-  pub_val=$(grep -E '^PUBLIC_URL=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || true)
-  local access_url="${pub_val:-http://${ip_val:-你的服务器IP}:${port_val:-8082}}"
-  local adm_user
-  adm_user=$(grep -E '^ADMIN_USERNAME=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "admin")
-
-  echo "============================================================"
-  echo "✅ [bot-friendguard] 好友代理流量与在线时长监控面板已启动！(专属用户: bot_friendguard)"
-  echo "🌐 面板访问地址: ${access_url}"
-  echo "👤 管理员账号  : ${adm_user}"
-  if [ -n "$shown_pwd" ]; then
-    echo "🔑 初始登录密码: ${shown_pwd} (已自动转存为 PBKDF2 强哈希)"
-  fi
-  echo "📂 隔离数据目录: ${data_dir} (权限 0700)"
-  echo "============================================================"
-  echo ""
-  su -s /bin/sh "$sys_user" -c "BOT_DATA_DIR='${data_dir}' BOT_ENV_FILE='${env_file}' '${py_bin}' '${FLEET_SRC_DIR}/friend_monitor/app.py' --print-scripts '${access_url}'"
-}
-
 cmd_create_custom() {
   local raw_name="$1"
   local src_path="$2"
@@ -662,10 +567,8 @@ case "$ACTION" in
       cmd_deploy_nodeseek "$@"
     elif [ "$TARGET" = "vpsprobe" ]; then
       cmd_deploy_vpsprobe "$@"
-    elif [ "$TARGET" = "friendguard" ]; then
-      cmd_deploy_friendguard "$@"
     else
-      echo "❌ 未知内置目标: ${TARGET}（可选: memorobot / nodeseek / vpsprobe / friendguard；自定义机器人请用 create）"
+      echo "❌ 未知内置目标: ${TARGET}（可选: memorobot / nodeseek / vpsprobe；自定义机器人请用 create）"
       exit 1
     fi
     ;;
@@ -705,7 +608,6 @@ case "$ACTION" in
     echo "  bash fleet.sh deploy memorobot          # 在沙箱 1 部署 MemoRobot (便签+事件+存款, 端口8080)"
     echo "  bash fleet.sh deploy nodeseek           # 在沙箱 2 部署 NodeSeek 简介双向传话机器人"
     echo "  bash fleet.sh deploy vpsprobe           # 在沙箱 3 部署 TeleProbe VPS 探针监控墙+告警Bot (端口8081)"
-    echo "  bash fleet.sh deploy friendguard        # 在沙箱 4 部署 FriendGuard 好友代理流量与在线时长监控 (端口8082)"
     echo "  bash fleet.sh create <名> <目录> [py]   # 将更多新机器人部署到独立隔离沙箱"
     echo "  bash fleet.sh status                    # 查看内存/硬盘余量与所有隔离机器人状态"
     echo "  bash fleet.sh logs <名称>               # 查看指定机器人实时运行日志"

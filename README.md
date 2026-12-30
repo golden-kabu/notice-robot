@@ -127,20 +127,12 @@ RELAY_BOT_TOKEN="在BotFather新建的传话BotToken" OWNER_CHAT_ID="你的账�
 # 4. 在独立沙箱 bot_vpsprobe 中部署 TeleProbe 多 VPS 探针监控墙 + 异常告警机器人 (默认端口 8081)
 PROBE_BOT_TOKEN="在BotFather新建的探针BotToken" OWNER_CHAT_ID="你的账号ID" ADMIN_PASSWORD="管理密码" bash fleet.sh deploy vpsprobe
 
-# 5. 在独立沙箱 bot_friendguard 中部署 FriendGuard 好友代理流量与在线时长监控面板 (默认端口 8082)
-ADMIN_PASSWORD="你的强密码" bash fleet.sh deploy friendguard
-
-# 6. 查看服务器内存/磁盘余量与所有隔离机器人状态
+# 5. 查看服务器内存/磁盘余量与所有隔离机器人状态
 bash fleet.sh status
 
-# 7. 后续接入更多任意 Python 机器人到独立沙箱
+# 6. 后续接入更多任意 Python 机器人到独立沙箱
 bash fleet.sh create mybot4 /path/to/mybot4 bot.py
 ```
-
-### 🛡️ FriendGuard 好友代理流量与在线时长监控面板 (`friend_monitor/`)
-- **Push 模式零侵入采集**：采集端纯 `bash + curl` 每分钟 cron 推送（0 常驻内存、不开入站端口、不碰 `443` 端口和 `sing-box` 配置），自带一键安装与一键零残留卸载脚本。
-- **精准防归零增量统计**：SQLite 增量持久化，支持采集端重启或月初 `nftables` 计数器归零后无缝衔接；展示实时 Mbps、今日/本月/历史流量、配额进度条（80% 橙 / 95% 红）及近 7/30 天双人对比柱状图。
-- **在线时长与防转借管控**：统计本次连续在线、今日/本月累计在线、最后活跃时间、今日 24 小时活跃热力条与近 7 天时长趋势；同一分钟 `>= 2` 个公网 IP 并发自动预警；支持在网页一键修改备注名/配额与「临时停用 / 恢复放行」，通过心跳回包在 1 分钟内安全下发至 `nftables blocked_ports`。
 
 ### 🖥️ TeleProbe 多 VPS 探针监控墙 + 异常告警机器人 (`vps_probe/`)
 - **极低资源占用**：主控端仅占 ~22MB 内存，被控小鸡 Agent 零依赖且仅占 **< 8MB 内存**。
