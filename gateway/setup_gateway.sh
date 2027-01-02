@@ -7,16 +7,15 @@
 #      appear in public Certificate Transparency (CT) logs.
 #   2. Authenticated Origin Pulls (mTLS) -> Caddy rejects all TLS clients that
 #      cannot present a Cloudflare-signed client certificate.
-#   3. Firewall (ufw) -> closes 80, 8080, 8081, 8443 externally; keeps SSH open;
+#   3. Firewall (ufw) -> closes 80, 8080, 8443 externally; keeps SSH open;
 #      restricts 443/tcp strictly to official Cloudflare IPv4/IPv6 CIDR ranges.
-#   4. Loopback-only backends -> TeleMemo (127.0.0.1:8080), TeleProbe
-#      (127.0.0.1:8081, PUBLIC_VIEW=0), VPS Monitor (https://127.0.0.1:8443).
+#   4. Loopback-only backends -> TeleMemo (127.0.0.1:8080) and VPS Monitor
+#      (https://127.0.0.1:8443).
 #   5. Fixed VPN Exit IP Whitelist -> enforced on admin panels (double-enforced
 #      on VPS Monitor at both Caddy and Python backend), while keeping SSH
-#      tunnel backup to 127.0.0.1:{8080,8081,8443} working at all times.
-#   6. Machine-to-machine agent push paths (/api/v1/ingest on VPS Monitor;
-#      /api/report, token-gated /agent.sh & /agent.py on TeleProbe) work over
-#      standard HTTPS port 443 with public system CA trust.
+#      tunnel backup to 127.0.0.1:{8080,8443} working at all times.
+#   6. Machine-to-machine agent push path (/api/v1/ingest on VPS Monitor) works
+#      over standard HTTPS port 443 with public system CA trust.
 # ==============================================================================
 
 set -euo pipefail
@@ -124,35 +123,30 @@ fi
 
 DEFAULT_MEMO_SUB="${MEMO_SUB:-tm-$(openssl rand -hex 4)}"
 DEFAULT_MON_SUB="${MONITOR_SUB:-vm-$(openssl rand -hex 4)}"
-DEFAULT_PROBE_SUB="${PROBE_SUB:-tp-$(openssl rand -hex 4)}"
 
 if [ "${NON_INTERACTIVE:-0}" != "1" ]; then
   read -r -p "TeleMemo 随机子域名前缀 [回车默认 ${DEFAULT_MEMO_SUB}]: " IN_MEMO
   MEMO_SUB="${IN_MEMO:-$DEFAULT_MEMO_SUB}"
   read -r -p "VPS Monitor 随机子域名前缀 [回车默认 ${DEFAULT_MON_SUB}]: " IN_MON
   MONITOR_SUB="${IN_MON:-$DEFAULT_MON_SUB}"
-  read -r -p "TeleProbe 随机子域名前缀 [回车默认 ${DEFAULT_PROBE_SUB}]: " IN_PROBE
-  PROBE_SUB="${IN_PROBE:-$DEFAULT_PROBE_SUB}"
 else
   MEMO_SUB="$DEFAULT_MEMO_SUB"
   MONITOR_SUB="$DEFAULT_MON_SUB"
-  PROBE_SUB="$DEFAULT_PROBE_SUB"
 fi
 
-for sub in "$MEMO_SUB" "$MONITOR_SUB" "$PROBE_SUB"; do
+for sub in "$MEMO_SUB" "$MONITOR_SUB"; do
   if ! printf '%s' "$sub" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$'; then
     echo "❌ 子域名前缀只允许小写字母、数字和短横线: ${sub}" >&2
     exit 1
   fi
 done
-if [ "$MEMO_SUB" = "$MONITOR_SUB" ] || [ "$MEMO_SUB" = "$PROBE_SUB" ] || [ "$MONITOR_SUB" = "$PROBE_SUB" ]; then
-  echo "❌ 三个项目的子域名前缀不能重复！" >&2
+if [ "$MEMO_SUB" = "$MONITOR_SUB" ]; then
+  echo "❌ 两个项目的子域名前缀不能重复！" >&2
   exit 1
 fi
 
 MEMO_HOST="${MEMO_SUB}.${BASE_DOMAIN}"
 MONITOR_HOST="${MONITOR_SUB}.${BASE_DOMAIN}"
-PROBE_HOST="${PROBE_SUB}.${BASE_DOMAIN}"
 
 if [ -z "${ADMIN_VPN_IPS:-}" ] || [ "${NON_INTERACTIVE:-0}" != "1" ]; then
   echo ""
@@ -201,7 +195,6 @@ cat > "$GW_ENV" <<EOF
 BASE_DOMAIN=${BASE_DOMAIN}
 MEMO_SUB=${MEMO_SUB}
 MONITOR_SUB=${MONITOR_SUB}
-PROBE_SUB=${PROBE_SUB}
 ADMIN_VPN_IPS=${NORM_VPN_CSV}
 LOCK_ALL_PANELS_TO_VPN_IPS=${LOCK_ALL_PANELS_TO_VPN_IPS}
 EOF
@@ -238,7 +231,7 @@ chmod 0644 "$CF_PULL_CA"
 echo "✅ Cloudflare Authenticated Origin Pull CA (mTLS) 就绪！"
 
 echo ""
-echo "🔒 [4/7] 将三大后端锁定为仅监听 127.0.0.1（零公网直连暴露）..."
+echo "🔒 [4/7] 将两大后端锁定为仅监听 127.0.0.1（零公网直连暴露）..."
 
 # 4.1 TeleMemo (127.0.0.1:8080)
 MEMO_ENV="/var/lib/bot-fleet/memorobot/.env"
@@ -255,21 +248,7 @@ else
   echo "   ⚠️  未找到 ${MEMO_ENV}，跳过 TeleMemo .env 修改"
 fi
 
-# 4.2 TeleProbe (127.0.0.1:8081, PUBLIC_VIEW=0)
-PROBE_ENV="/var/lib/bot-fleet/vpsprobe/.env"
-if [ -f "$PROBE_ENV" ]; then
-  set_env_kv "$PROBE_ENV" "HOST" "127.0.0.1"
-  set_env_kv "$PROBE_ENV" "PUBLIC_VIEW" "0"
-  set_env_kv "$PROBE_ENV" "PUBLIC_URL" "https://${PROBE_HOST}"
-  chown bot_vpsprobe:bot_vpsprobe "$PROBE_ENV"
-  chmod 0600 "$PROBE_ENV"
-  systemctl restart bot-vpsprobe.service
-  echo "   ✅ TeleProbe 已锁定监听 127.0.0.1:8081（PUBLIC_VIEW=0 私密模式）"
-else
-  echo "   ⚠️  未找到 ${PROBE_ENV}，跳过 TeleProbe .env 修改"
-fi
-
-# 4.3 VPS Monitor (https://127.0.0.1:8443, Direct TLS to backend + TRUST_LOCAL_TLS_PROXY=1 + VPN IP whitelist)
+# 4.2 VPS Monitor (https://127.0.0.1:8443, Direct TLS to backend + TRUST_LOCAL_TLS_PROXY=1 + VPN IP whitelist)
 MON_ENV="/etc/vps-monitor/server.env"
 if [ -f "$MON_ENV" ]; then
   if [ -f "/etc/vps-monitor/server.crt" ]; then
@@ -426,54 +405,6 @@ ${backend_ca_block}
         }
     }
 
-    # 3. TeleProbe (127.0.0.1:8081)
-    @teleprobe host ${PROBE_HOST}
-    handle @teleprobe {
-        @probe_agent {
-            path /api/report /agent.sh /agent.py
-        }
-        handle @probe_agent {
-            request_body {
-                max_size 2MB
-            }
-            reverse_proxy http://127.0.0.1:8081 {
-                header_up -Forwarded
-                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
-                header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
-                header_up X-Forwarded-Proto https
-            }
-        }
-CADDYEOF
-
-  if [ "$LOCK_ALL_PANELS_TO_VPN_IPS" = "1" ]; then
-    cat >> "${CADDY_DIR}/Caddyfile" <<CADDYEOF
-        handle @vpn_allowed {
-            reverse_proxy http://127.0.0.1:8081 {
-                header_up -Forwarded
-                header_up X-Real-IP {http.request.header.CF-Connecting-IP}
-                header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
-                header_up X-Forwarded-Proto https
-            }
-        }
-        handle {
-            respond "" 403
-        }
-    }
-CADDYEOF
-  else
-    cat >> "${CADDY_DIR}/Caddyfile" <<CADDYEOF
-        reverse_proxy http://127.0.0.1:8081 {
-            header_up -Forwarded
-            header_up X-Real-IP {http.request.header.CF-Connecting-IP}
-            header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
-            header_up X-Forwarded-Proto https
-        }
-    }
-CADDYEOF
-  fi
-
-  cat >> "${CADDY_DIR}/Caddyfile" <<CADDYEOF
-
     # Root domain & all unknown subdomains -> immediately drop connection (zero info leak)
     handle {
         abort
@@ -509,7 +440,7 @@ systemctl restart caddy
 echo "✅ Caddy 已安全启动（仅监听 443/tcp，mTLS 双向认证生效）！"
 
 echo ""
-echo "🧱 [6/7] 配置防火墙 (ufw)：保护 SSH，关闭 80/8080/8081/8443，443 仅放行 Cloudflare 官方回源 IP..."
+echo "🧱 [6/7] 配置防火墙 (ufw)：保护 SSH，关闭 80/8080/8443，443 仅放行 Cloudflare 官方回源 IP..."
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
 
@@ -522,8 +453,8 @@ for sp in $SSH_PORTS; do
   fi
 done
 
-# Remove any old public open-to-all rules for 80, 443, 8080, 8081, 8443
-for oldp in 80 443 8080 8081 8443; do
+# Remove any old public open-to-all rules for 80, 443, 8080, 8443
+for oldp in 80 443 8080 8443; do
   ufw --force delete allow "${oldp}/tcp" >/dev/null 2>&1 || true
   ufw --force delete allow "${oldp}" >/dev/null 2>&1 || true
 done
@@ -636,24 +567,23 @@ chmod 700 /root/gen-agent-domain.sh
 
 echo ""
 echo "========================================================================"
-echo "🎉 最高安全隐私网关已部署完成！请立刻收藏以下三个私密入口（绝不外传）："
+echo "🎉 最高安全隐私网关已部署完成！请立刻收藏以下两个私密入口（绝不外传）："
 echo "   📝 TeleMemo 便签与互传:  https://${MEMO_HOST}"
 echo "   🏆 VPS Monitor 黄金面板: https://${MONITOR_HOST}"
-echo "   📡 TeleProbe 探针面板:   https://${PROBE_HOST}"
 echo ""
 echo "🔒 当前安全状态："
 echo "   • 根域名 https://${BASE_DOMAIN} 与一切未知子域名 -> 静默丢弃 (abort)"
 echo "   • 仅放行固定 VPN 出口 IP: ${NORM_VPN_CSV}"
-echo "   • 后端监听: 127.0.0.1:8080 / 127.0.0.1:8081 / https://127.0.0.1:8443"
-echo "   • 防火墙: 80/8080/8081/8443 对外全部关闭；443 仅接受 Cloudflare mTLS 回源"
+echo "   • 后端监听: 127.0.0.1:8080 / https://127.0.0.1:8443"
+echo "   • 防火墙: 80/8080/8443 对外全部关闭；443 仅接受 Cloudflare mTLS 回源"
 echo ""
 echo "🛰️  已部署的远程旧小鸡（如 uk-dual-isp）一键切到 443 域名推送（粘贴到旧小鸡运行）："
 echo "   sed -i 's|^SERVER_URL=.*|SERVER_URL=https://${MONITOR_HOST}/api/v1/ingest|; s|^CA_CERT_FILE=.*|CA_CERT_FILE=|' /etc/vps-monitor-agent/agent.env && systemctl restart vps-monitor-agent.service"
 echo ""
 echo "➕ 以后接入新被监控小鸡，在主控机运行:  bash /root/gen-agent-domain.sh"
-echo "🆘 备用 SSH 隧道（不经域名直连本机 3 个服务）："
-echo "   ssh -L 8080:127.0.0.1:8080 -L 8081:127.0.0.1:8081 -L 8443:127.0.0.1:8443 root@<主控IP>"
+echo "🆘 备用 SSH 隧道（不经域名直连本机 2 个服务）："
+echo "   ssh -L 8080:127.0.0.1:8080 -L 8443:127.0.0.1:8443 root@<主控IP>"
 echo "========================================================================"
 echo ""
 echo "📊 当前监听端口核验："
-ss -tulpn | grep -E ':443|:8080|:8081|:8443' || true
+ss -tulpn | grep -E ':443|:8080|:8443' || true

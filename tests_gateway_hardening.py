@@ -4,18 +4,17 @@ Security regression suite for Cloudflare Zero-Leak Gateway + backend hardening:
 - TeleMemo (app.py): XFF rightmost-non-loopback resolution (blocks leftmost spoofing),
   non-loopback proxy-header rejection, sibling-prefix static traversal defense,
   send_error security headers, X-Robots-Tag, conditional HSTS.
-- TeleProbe (vps_probe/app.py, db.py, agent_template.py): private-by-default PUBLIC_VIEW=0,
-  ProbeLoginGuard brute-force lockout (5 fails -> 429) immune to leftmost XFF spoofing,
-  full HTTP security headers + X-Robots-Tag, token-gated /agent.py & /agent.sh,
-  TeleProbe-Agent/1.0 custom User-Agent (Cloudflare BIC safe), sibling-prefix traversal.
 - Gateway hygiene: pure LF endings on fleet.sh & gateway/setup_gateway.sh, zero leaked
-  real domain/IPs in tracked gateway files, multi-IP Caddy @vpn_allowed block, bash -n check.
+  real domain/IPs in tracked gateway files, multi-IP Caddy @vpn_allowed block,
+  complete removal of legacy probe artifacts, bash -n syntax check.
 """
 
 import gc
 import io
+import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,16 +31,12 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 os.environ["BOT_DATA_DIR"] = str(TMP_DIR / "data")
 os.environ["BOT_ENV_FILE"] = str(TMP_DIR / ".env")
 os.environ["WEB_PASSWORD"] = "MemoHardened!2026"
-os.environ["ADMIN_PASSWORD"] = "ProbeHardened!2026"
 os.environ["TELEGRAM_BOT_TOKEN"] = "123456:DUMMY"
 os.environ["TELEGRAM_CHAT_ID"] = "100001"
-os.environ.pop("PUBLIC_VIEW", None)
 
 sys.path.insert(0, str(BASE_DIR))
 
 import app as memo_app  # noqa: E402
-from vps_probe import app as probe_app  # noqa: E402
-from vps_probe.db import probe_config, probe_db  # noqa: E402
 
 
 class DummySocket:
@@ -107,7 +102,7 @@ def assert_security_headers(hdrs: dict, expect_hsts: bool = False):
 
 
 def test_telememo_hardening():
-    print("[1/4] Testing TeleMemo XFF anti-spoofing, traversal & security headers...")
+    print("[1/3] Testing TeleMemo XFF anti-spoofing, traversal & security headers...")
 
     # 1. Leftmost XFF spoofing behind loopback proxy MUST NOT bypass LoginGuard
     for i in range(4):
@@ -187,7 +182,7 @@ def test_telememo_hardening():
     )
     assert st == 200, f"Clean X-Real-IP should succeed even if XFF has locked IP, got {st}: {raw}"
 
-    # 4. Sibling-prefix static traversal (/../static_secret/secret.txt)
+    # 4. Sibling-prefix static traversal (/../memo_static_secret/secret.txt)
     fake_static = TMP_DIR / "memo_static"
     sibling_secret = TMP_DIR / "memo_static_secret"
     fake_static.mkdir(parents=True, exist_ok=True)
@@ -213,153 +208,8 @@ def test_telememo_hardening():
     print("   OK")
 
 
-def test_teleprobe_hardening():
-    print("[2/4] Testing TeleProbe private default, lockout, headers, token-gated agent & traversal...")
-
-    # 1. Default PUBLIC_VIEW must be "0" -> unauthenticated /api/status returns 401
-    assert probe_config.get("PUBLIC_VIEW") == "0", f"Expected PUBLIC_VIEW='0', got {probe_config.get('PUBLIC_VIEW')!r}"
-    st, hdrs, _ = send_raw(
-        probe_app.TeleProbeHandler,
-        "GET",
-        "/api/status",
-        headers={"X-Forwarded-Proto": "https"},
-        client_ip="127.0.0.1",
-    )
-    assert st == 401, f"Unauthenticated /api/status must return 401 in private default, got {st}"
-    assert_security_headers(hdrs, expect_hsts=True)
-
-    # 2. Brute-force lockout immune to leftmost XFF spoofing
-    for i in range(4):
-        st, hdrs, _ = send_raw(
-            probe_app.TeleProbeHandler,
-            "POST",
-            "/api/auth/login",
-            json.dumps({"password": f"wrong-{i}"}).encode("utf-8"),
-            {
-                "Content-Type": "application/json",
-                "X-Forwarded-For": f"198.18.10.{i + 1}, 203.0.113.66",
-            },
-            client_ip="127.0.0.1",
-        )
-        assert st == 403, f"TeleProbe attempt {i+1} expected 403, got {st}"
-        assert_security_headers(hdrs, expect_hsts=False)
-
-    st, hdrs, _ = send_raw(
-        probe_app.TeleProbeHandler,
-        "POST",
-        "/api/auth/login",
-        json.dumps({"password": "wrong-5"}).encode("utf-8"),
-        {
-            "Content-Type": "application/json",
-            "X-Forwarded-For": "198.18.10.99, 203.0.113.66",
-        },
-        client_ip="127.0.0.1",
-    )
-    assert st == 429, f"TeleProbe 5th bad attempt must return 429, got {st}"
-
-    # Locked IP stays blocked even with valid password
-    st, _, _ = send_raw(
-        probe_app.TeleProbeHandler,
-        "POST",
-        "/api/auth/login",
-        json.dumps({"password": "ProbeHardened!2026"}).encode("utf-8"),
-        {
-            "Content-Type": "application/json",
-            "X-Real-IP": "203.0.113.66",
-        },
-        client_ip="127.0.0.1",
-    )
-    assert st == 429, f"Locked IP must stay blocked with 429, got {st}"
-
-    # Clean IP succeeds
-    st, hdrs, raw = send_raw(
-        probe_app.TeleProbeHandler,
-        "POST",
-        "/api/auth/login",
-        json.dumps({"password": "ProbeHardened!2026"}).encode("utf-8"),
-        {
-            "Content-Type": "application/json",
-            "X-Real-IP": "203.0.113.77",
-            "X-Forwarded-Proto": "https",
-        },
-        client_ip="127.0.0.1",
-    )
-    assert st == 200, f"Clean IP login expected 200, got {st}: {raw}"
-    assert_security_headers(hdrs, expect_hsts=True)
-    admin_tok = json.loads(raw.decode("utf-8"))["token"]
-    assert len(admin_tok) == 64
-
-    # Authenticated /api/status succeeds
-    st, _, _ = send_raw(
-        probe_app.TeleProbeHandler,
-        "GET",
-        "/api/status",
-        headers={"Authorization": f"Bearer {admin_tok}"},
-        client_ip="127.0.0.1",
-    )
-    assert st == 200, f"Authenticated /api/status expected 200, got {st}"
-
-    # 3. Token-gated /agent.py & /agent.sh
-    for bad_path in ("/agent.py", "/agent.py?token=invalid_tok", "/agent.sh", "/agent.sh?token=invalid_tok"):
-        st, hdrs, body = send_raw(probe_app.TeleProbeHandler, "GET", bad_path, client_ip="127.0.0.1")
-        assert st == 404 and body == b"", f"{bad_path} must return 404 empty body, got {st} {body!r}"
-        assert_security_headers(hdrs, expect_hsts=False)
-
-    nodes = probe_db.list_nodes(include_secrets=True)
-    assert nodes, "Expected seeded local node"
-    valid_node_tok = nodes[0]["node_token"]
-
-    st, hdrs, agent_py = send_raw(
-        probe_app.TeleProbeHandler,
-        "GET",
-        f"/agent.py?token={valid_node_tok}",
-        client_ip="127.0.0.1",
-    )
-    assert st == 200, f"Valid /agent.py expected 200, got {st}"
-    assert b"TeleProbe-Agent/1.0" in agent_py, "Agent must include custom User-Agent for Cloudflare compatibility"
-    assert_security_headers(hdrs, expect_hsts=False)
-
-    st, hdrs, agent_sh = send_raw(
-        probe_app.TeleProbeHandler,
-        "GET",
-        f"/agent.sh?token={valid_node_tok}",
-        headers={"X-Forwarded-Proto": "https"},
-        client_ip="127.0.0.1",
-    )
-    assert st == 200, f"Valid /agent.sh expected 200, got {st}"
-    assert f"/agent.py?token={valid_node_tok}".encode("utf-8") in agent_sh, "agent.sh must pass token to /agent.py"
-    assert_security_headers(hdrs, expect_hsts=True)
-
-    # 4. Sibling-prefix static traversal
-    fake_static = TMP_DIR / "probe_static"
-    sibling_secret = TMP_DIR / "probe_static_secret"
-    fake_static.mkdir(parents=True, exist_ok=True)
-    sibling_secret.mkdir(parents=True, exist_ok=True)
-    (fake_static / "index.html").write_text("<html>probe</html>", encoding="utf-8")
-    (sibling_secret / "secret.txt").write_text("TOP_SECRET_PROBE_LEAK", encoding="utf-8")
-
-    orig_static = probe_app.STATIC_DIR
-    try:
-        probe_app.STATIC_DIR = fake_static
-        st, hdrs, body = send_raw(
-            probe_app.TeleProbeHandler,
-            "GET",
-            "/../probe_static_secret/secret.txt",
-            client_ip="127.0.0.1",
-        )
-        assert st == 403 and body == b"", f"Probe sibling traversal must return 403 empty body, got {st}"
-        assert b"TOP_SECRET_PROBE_LEAK" not in body
-        assert_security_headers(hdrs, expect_hsts=False)
-    finally:
-        probe_app.STATIC_DIR = orig_static
-
-    print("   OK")
-
-
 def test_gateway_scripts_and_privacy_hygiene():
-    print("[3/4] Testing LF endings, Caddy multi-IP syntax & zero secret/domain leaks in tracked gateway files...")
-    import ipaddress
-    import re
+    print("[2/3] Testing LF endings, Caddy multi-IP syntax, zero leaks & full probe removal...")
 
     # Pure LF endings required on Linux shell scripts
     for rel in ("fleet.sh", "gateway/setup_gateway.sh"):
@@ -402,23 +252,57 @@ def test_gateway_scripts_and_privacy_hygiene():
     assert "mode require_and_verify" in gw_text, "Caddy must enforce mTLS require_and_verify"
     assert "abort" in gw_text, "Unknown subdomains and root domain must abort immediately"
 
+    # Confirm legacy probe directory and all references are completely removed
+    removed_dir = "vps" + "_probe"
+    assert not (BASE_DIR / removed_dir).exists(), f"{removed_dir}/ directory must not exist!"
+    removed_re = re.compile(
+        "|".join(
+            [
+                "tele" + "probe",
+                "vps" + "_probe",
+                "vps" + "probe",
+                "80" + "81",
+                "probe" + "_sub",
+                "probe" + "_host",
+            ]
+        ),
+        flags=re.IGNORECASE,
+    )
+    for rel in (
+        "fleet.sh",
+        "README.md",
+        "gateway/setup_gateway.sh",
+        "gateway/README.md",
+        "vps-monitor/README.md",
+    ):
+        txt = (BASE_DIR / rel).read_text(encoding="utf-8")
+        m = removed_re.search(txt)
+        assert m is None, f"Residual removed probe reference {m.group(0)!r} found in {rel}!"
+
     print("   OK")
 
 
-def test_bash_syntax_if_available():
-    print("[4/4] Checking bash -n syntax on fleet.sh & gateway/setup_gateway.sh...")
+def _find_usable_bash() -> str:
     bash_bin = shutil.which("bash")
+    if bash_bin and "system32" not in bash_bin.lower():
+        return bash_bin
+    git_exe = shutil.which("git")
+    if git_exe:
+        cand = Path(git_exe).resolve().parent.parent / "bin" / "bash.exe"
+        if cand.is_file():
+            return str(cand)
+    for fallback in (Path(r"C:\Program Files\Git\bin\bash.exe"), Path(r"D:\Git\bin\bash.exe")):
+        if fallback.is_file():
+            return str(fallback)
+    return ""
+
+
+def test_bash_syntax_if_available():
+    print("[3/3] Checking bash -n syntax on fleet.sh & gateway/setup_gateway.sh...")
+    bash_bin = _find_usable_bash()
     if not bash_bin:
-        print("   SKIP (bash not found in PATH)")
+        print("   SKIP (no usable bash found)")
         return
-    # Avoid invoking WSL bash if it maps to System32\bash.exe without distro
-    if "system32" in bash_bin.lower():
-        git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
-        if git_bash.is_file():
-            bash_bin = str(git_bash)
-        else:
-            print("   SKIP (only System32 bash.exe found)")
-            return
 
     for rel in ("fleet.sh", "gateway/setup_gateway.sh"):
         res = subprocess.run([bash_bin, "-n", str(BASE_DIR / rel)], capture_output=True, text=True)
@@ -429,7 +313,6 @@ def test_bash_syntax_if_available():
 def main():
     try:
         test_telememo_hardening()
-        test_teleprobe_hardening()
         test_gateway_scripts_and_privacy_hygiene()
         test_bash_syntax_if_available()
         print("\nALL GATEWAY & BACKEND HARDENING TESTS PASSED!")

@@ -64,7 +64,7 @@ systemctl status vps-monitor-server.service --no-pager
 
 1. **方式 A（推荐默认）：SSH 隧道本地访问 + 防火墙仅对被监控 VPS 放行 `8443/tcp`**
    - 保持 `ADMIN_ALLOWED_IPS=` 留空（管理面仅放行 `127.0.0.1` / `::1`）且 `TRUST_LOCAL_TLS_PROXY=0`。
-   - 在 Nuyek 防火墙 / 云安全组中，对 `8443/tcp` **仅放行各被监控 VPS（Agent）的公网 IP**（绝不对 `0.0.0.0/0` 开放，也不改动现有 `8080`/`8081` 规则），使 `8443` 对公网扫描器完全不可见。
+   - 在 Nuyek 防火墙 / 云安全组中，对 `8443/tcp` **仅放行各被监控 VPS（Agent）的公网 IP**（绝不对 `0.0.0.0/0` 开放，也不改动现有 `8080` 规则），使 `8443` 对公网扫描器完全不可见。
    - 在本机终端建立 SSH 加密隧道：
      ```bash
      ssh -N -L 8443:127.0.0.1:8443 <SSH_USER>@<SERVER_PUBLIC_IP>
