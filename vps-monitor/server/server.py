@@ -820,6 +820,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
 
     def send_error(self, code, message=None, explain=None):
         """Attach identical strict security headers and empty body to all default error responses."""

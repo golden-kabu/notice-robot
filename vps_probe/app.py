@@ -8,10 +8,14 @@ TeleProbe — 轻量多 VPS 探针监控面板 + Telegram 异常告警机器人
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
+import os
 import re
+import ssl
 import sys
+import threading
 import time
 import traceback
 import urllib.parse
@@ -28,6 +32,77 @@ from vps_probe.db import probe_config, probe_db
 from vps_probe.monitor import monitor_engine
 
 STATIC_DIR = BASE_DIR / "static"
+LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
+
+PROBE_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
+
+
+def _normalize_ip(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text or "/" in text or "*" in text or "%" in text:
+        raise ValueError("Invalid IP")
+    addr = ipaddress.ip_address(text)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def _is_path_within(target: Path, root: Path) -> bool:
+    resolved_target = target.resolve()
+    resolved_root = root.resolve()
+    if hasattr(resolved_target, "is_relative_to"):
+        return resolved_target.is_relative_to(resolved_root)
+    try:
+        return os.path.commonpath([str(resolved_root), str(resolved_target)]) == str(resolved_root)
+    except ValueError:
+        return False
+
+
+class ProbeLoginGuard:
+    """Per-IP brute-force lockout for TeleProbe admin login (5 fails -> 15 min lock)."""
+
+    MAX_ATTEMPTS = 5
+    LOCK_SECONDS = 15 * 60
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._records: dict[str, dict] = {}
+
+    def check_locked(self, ip: str) -> int:
+        with self._lock:
+            rec = self._records.get(ip)
+            if not rec:
+                return 0
+            rem = int(rec.get("locked_until", 0) - time.time())
+            if rem <= 0:
+                if rec.get("locked_until", 0) > 0:
+                    self._records.pop(ip, None)
+                return 0
+            return rem
+
+    def record_failure(self, ip: str) -> tuple[int, int]:
+        with self._lock:
+            rec = self._records.setdefault(ip, {"fails": 0, "locked_until": 0})
+            rec["fails"] += 1
+            if rec["fails"] >= self.MAX_ATTEMPTS:
+                rec["locked_until"] = time.time() + self.LOCK_SECONDS
+                return 0, self.LOCK_SECONDS
+            return self.MAX_ATTEMPTS - rec["fails"], 0
+
+    def record_success(self, ip: str):
+        with self._lock:
+            self._records.pop(ip, None)
+
+
+probe_login_guard = ProbeLoginGuard()
 
 
 def make_admin_token(password: str) -> str:
@@ -48,9 +123,72 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
             return
         sys.stdout.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
 
+    def _normalized_peer_ip(self) -> str:
+        raw = self.client_address[0] if self.client_address else ""
+        try:
+            return _normalize_ip(raw)
+        except ValueError:
+            return raw or "unknown"
+
+    def _client_ip(self) -> str:
+        peer = self._normalized_peer_ip()
+        if peer in LOOPBACK_IPS:
+            xri_list = self.headers.get_all("X-Real-IP") or []
+            if len(xri_list) == 1:
+                try:
+                    return _normalize_ip(xri_list[0])
+                except ValueError:
+                    pass
+            xff_list = self.headers.get_all("X-Forwarded-For") or []
+            if xff_list:
+                parts = [p.strip() for hdr in xff_list for p in hdr.split(",") if p.strip()]
+                for raw_hop in reversed(parts):
+                    try:
+                        hop = _normalize_ip(raw_hop)
+                    except ValueError:
+                        return peer
+                    if hop in LOOPBACK_IPS:
+                        continue
+                    return hop
+        return peer
+
+    def _is_https_request(self) -> bool:
+        peer = self._normalized_peer_ip()
+        if peer in LOOPBACK_IPS:
+            protos = self.headers.get_all("X-Forwarded-Proto") or []
+            if len(protos) == 1 and protos[0].lower().strip() == "https":
+                return True
+        return isinstance(getattr(self, "connection", None), ssl.SSLSocket)
+
+    def _send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+        self.send_header("Content-Security-Policy", PROBE_CSP)
+        if self._is_https_request():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+    def send_error(self, code, message=None, explain=None):
+        try:
+            shortmsg, _ = self.responses[code]
+        except KeyError:
+            shortmsg = "Error"
+        self.log_error("code %d, message %s", code, message or shortmsg)
+        self.send_response(code, message or shortmsg)
+        self._send_security_headers()
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
     def _send_json(self, status: int, data: dict):
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        self._send_security_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
@@ -60,6 +198,7 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
     def _send_text(self, status: int, text: str, content_type: str = "text/plain; charset=utf-8"):
         raw = text.encode("utf-8")
         self.send_response(status)
+        self._send_security_headers()
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
@@ -88,23 +227,28 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
         if configured:
             return configured
         host_hdr = (self.headers.get("Host") or f"127.0.0.1:{probe_config.get('PORT', '8081')}").strip()
-        proto = self.headers.get("X-Forwarded-Proto") or "http"
+        proto = "https" if self._is_https_request() else "http"
         return f"{proto}://{host_hdr}"
 
     def _serve_static(self, rel_path: str):
+        static_root = STATIC_DIR.resolve()
         if rel_path in ("", "/"):
-            target = STATIC_DIR / "index.html"
+            target = (static_root / "index.html").resolve()
         else:
-            clean = rel_path.lstrip("/")
+            decoded = urllib.parse.unquote(rel_path)
+            if "\x00" in decoded or "\\" in decoded:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            clean = decoded.lstrip("/")
             if clean.startswith("static/"):
                 clean = clean[len("static/") :]
-            target = (STATIC_DIR / clean).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())):
+            target = (static_root / clean).resolve()
+            if not _is_path_within(target, static_root):
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
 
         if not target.exists() or not target.is_file():
-            target = STATIC_DIR / "index.html"
+            target = (static_root / "index.html").resolve()
 
         ctype, _ = mimetypes.guess_type(str(target))
         ctype = ctype or "application/octet-stream"
@@ -113,6 +257,7 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
 
         raw = target.read_bytes()
         self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-cache")
@@ -126,8 +271,12 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        # Public agent script endpoints
+        # Token-gated agent download endpoints (hide probe fingerprint from scanners)
         if path == "/agent.py":
+            tok = (qs.get("token") or [""])[0].strip()
+            if not tok or not probe_db.get_node_by_token(tok):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
             self._send_text(200, AGENT_PY_SOURCE, "text/x-python; charset=utf-8")
             return
 
@@ -135,7 +284,7 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
             tok = (qs.get("token") or [""])[0].strip()
             node = probe_db.get_node_by_token(tok)
             if not node:
-                self._send_text(403, "echo '❌ 无效的节点 Token，请从探针面板重新复制安装命令'; exit 1\n")
+                self.send_error(HTTPStatus.NOT_FOUND)
                 return
             script = build_agent_install_sh(self._resolve_master_url(), tok)
             self._send_text(200, script, "text/x-shellscript; charset=utf-8")
@@ -148,7 +297,7 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
         try:
             is_adm = self._is_admin()
             has_pwd = bool(probe_config.get("ADMIN_PASSWORD", ""))
-            pub_view = probe_config.get("PUBLIC_VIEW", "1") == "1"
+            pub_view = probe_config.get("PUBLIC_VIEW", "0") == "1"
 
             if path == "/api/auth/status":
                 self._send_json(
@@ -260,10 +409,27 @@ class TeleProbeHandler(BaseHTTPRequestHandler):
                 if not pwd:
                     self._send_json(200, {"ok": True, "token": ""})
                     return
+                client_ip = self._client_ip()
+                locked_rem = probe_login_guard.check_locked(client_ip)
+                if locked_rem > 0:
+                    mins = max(1, (locked_rem + 59) // 60)
+                    self._send_json(
+                        429,
+                        {"ok": False, "error": f"密码尝试次数过多，当前 IP 已安全锁定约 {mins} 分钟"},
+                    )
+                    return
                 if safe_compare(str(body.get("password") or ""), pwd):
+                    probe_login_guard.record_success(client_ip)
                     self._send_json(200, {"ok": True, "token": make_admin_token(pwd)})
                 else:
-                    self._send_json(403, {"ok": False, "error": "管理员密码错误"})
+                    left, lock_sec = probe_login_guard.record_failure(client_ip)
+                    if lock_sec > 0:
+                        self._send_json(
+                            429,
+                            {"ok": False, "error": f"连续失败已达上限，当前 IP 已锁定 {lock_sec // 60} 分钟"},
+                        )
+                    else:
+                        self._send_json(403, {"ok": False, "error": f"管理员密码错误，还可尝试 {left} 次"})
                 return
 
             if not self._is_admin():

@@ -21,7 +21,7 @@ class ProbeConfig:
         "HOST": "0.0.0.0",
         "PORT": "8081",
         "ADMIN_PASSWORD": "",
-        "PUBLIC_VIEW": "1",
+        "PUBLIC_VIEW": "0",
         "PUBLIC_URL": "",
         "TZ_OFFSET": "8",
         "TELEGRAM_PROXY": "",

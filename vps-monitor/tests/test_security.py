@@ -121,6 +121,7 @@ def assert_strict_security_headers(server_mod, hdrs: dict):
     assert hdrs.get("referrer-policy") == "no-referrer"
     assert "max-age=31536000" in (hdrs.get("strict-transport-security") or "")
     assert "geolocation=()" in (hdrs.get("permissions-policy") or "")
+    assert hdrs.get("x-robots-tag") == "noindex, nofollow, noarchive"
 
 
 def _collect_target_names(target) -> set[str]:

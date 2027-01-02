@@ -245,10 +245,13 @@ EOF
     "160M" \
     "256M"
 
-  local port_val
+  local host_val port_val
+  host_val=$(grep -E '^HOST=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "0.0.0.0")
   port_val=$(grep -E '^PORT=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "8080")
-  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-    ufw allow "${port_val}/tcp" >/dev/null 2>&1 || true
+  if [ "$host_val" != "127.0.0.1" ] && [ "$host_val" != "::1" ]; then
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+      ufw allow "${port_val}/tcp" >/dev/null 2>&1 || true
+    fi
   fi
 
   local ip_val
@@ -342,7 +345,7 @@ cmd_deploy_vpsprobe() {
     [ -z "$ADMIN_PASSWORD" ] && read -r -p "请设置探针面板管理员密码 (必填推荐): " ADMIN_PASSWORD
     OWNER_CHAT_ID="${OWNER_CHAT_ID:-8300431826}"
     PORT="${PORT:-8081}"
-    PUBLIC_VIEW="${PUBLIC_VIEW:-1}"
+    PUBLIC_VIEW="${PUBLIC_VIEW:-0}"
     TZ_OFFSET="${TZ_OFFSET:-8}"
 
     cat >"$env_file" <<EOF
@@ -382,10 +385,13 @@ EOF
     "72M" \
     "96M"
 
-  local port_val
+  local host_val port_val
+  host_val=$(grep -E '^HOST=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "0.0.0.0")
   port_val=$(grep -E '^PORT=' "$env_file" | cut -d'=' -f2 | tr -d ' "\r' || echo "8081")
-  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-    ufw allow "${port_val}/tcp" >/dev/null 2>&1 || true
+  if [ "$host_val" != "127.0.0.1" ] && [ "$host_val" != "::1" ]; then
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+      ufw allow "${port_val}/tcp" >/dev/null 2>&1 || true
+    fi
   fi
 
   local ip_val

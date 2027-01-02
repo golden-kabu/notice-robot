@@ -165,6 +165,7 @@ def main():
                 headers={
                     "Content-Type": "application/json",
                     "X-Node-Token": NODE_TOKEN,
+                    "User-Agent": "TeleProbe-Agent/1.0",
                 },
                 method="POST",
             )
@@ -212,7 +213,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 echo "📥 正在下载轻量探针脚本 (< 8MB 内存占用)..."
-curl -fsSL "{clean_url}/agent.py" -o /opt/teleprobe-agent.py
+curl -fsSL "{clean_url}/agent.py?token={node_token}" -o /opt/teleprobe-agent.py
 chmod 0755 /opt/teleprobe-agent.py
 
 cat >/etc/teleprobe-agent.env <<EOF

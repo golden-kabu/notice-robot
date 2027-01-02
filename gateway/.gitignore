@@ -1,0 +1,7 @@
+# Local untracked gateway secrets, certs, and private domain configuration
+.env
+*.env
+*.crt
+*.key
+*.pem
+*.local*

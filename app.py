@@ -6,6 +6,7 @@ TeleMemo Hub — 随身便签 + 周期事件 Telegram 提醒管家
 
 import datetime
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -32,6 +33,28 @@ from core.telegram_bot import (
 from core.vault import MAX_UPLOAD_BYTES, login_guard, vault
 
 STATIC_DIR = BASE_DIR / "static"
+LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
+
+
+def _normalize_ip(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text or "/" in text or "*" in text or "%" in text:
+        raise ValueError("Invalid IP")
+    addr = ipaddress.ip_address(text)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def _is_path_within(target: Path, root: Path) -> bool:
+    resolved_target = target.resolve()
+    resolved_root = root.resolve()
+    if hasattr(resolved_target, "is_relative_to"):
+        return resolved_target.is_relative_to(resolved_root)
+    try:
+        return os.path.commonpath([str(resolved_root), str(resolved_target)]) == str(resolved_root)
+    except ValueError:
+        return False
 
 SECURITY_CSP = (
     "default-src 'self'; "
@@ -127,22 +150,40 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
             return
         sys.stdout.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
 
+    def _normalized_peer_ip(self) -> str:
+        raw = self.client_address[0] if self.client_address else ""
+        try:
+            return _normalize_ip(raw)
+        except ValueError:
+            return raw or "unknown"
+
     def _client_ip(self) -> str:
-        peer = self.client_address[0] if self.client_address else "unknown"
-        if peer in ("127.0.0.1", "::1"):
-            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-            if xff:
-                return xff
-            xri = (self.headers.get("X-Real-IP") or "").strip()
-            if xri:
-                return xri
+        peer = self._normalized_peer_ip()
+        if peer in LOOPBACK_IPS:
+            xri_list = self.headers.get_all("X-Real-IP") or []
+            if len(xri_list) == 1:
+                try:
+                    return _normalize_ip(xri_list[0])
+                except ValueError:
+                    pass
+            xff_list = self.headers.get_all("X-Forwarded-For") or []
+            if xff_list:
+                parts = [p.strip() for hdr in xff_list for p in hdr.split(",") if p.strip()]
+                for raw_hop in reversed(parts):
+                    try:
+                        hop = _normalize_ip(raw_hop)
+                    except ValueError:
+                        return peer
+                    if hop in LOOPBACK_IPS:
+                        continue
+                    return hop
         return peer
 
     def _is_https_request(self) -> bool:
-        peer = self.client_address[0] if self.client_address else ""
-        if peer in ("127.0.0.1", "::1"):
-            proto = (self.headers.get("X-Forwarded-Proto") or "").lower().strip()
-            if proto == "https":
+        peer = self._normalized_peer_ip()
+        if peer in LOOPBACK_IPS:
+            protos = self.headers.get_all("X-Forwarded-Proto") or []
+            if len(protos) == 1 and protos[0].lower().strip() == "https":
                 return True
         return isinstance(getattr(self, "connection", None), ssl.SSLSocket)
 
@@ -151,9 +192,25 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
         self.send_header("Content-Security-Policy", SECURITY_CSP)
         if self._is_https_request():
             self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+    def send_error(self, code, message=None, explain=None):
+        try:
+            shortmsg, _ = self.responses[code]
+        except KeyError:
+            shortmsg = "Error"
+        self.log_error("code %d, message %s", code, message or shortmsg)
+        self.send_response(code, message or shortmsg)
+        self._send_security_headers()
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
 
     def _send_json(self, status: int, data: dict, extra_headers: dict = None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -219,14 +276,19 @@ class TeleMemoHandler(BaseHTTPRequestHandler):
         return False
 
     def _serve_static(self, rel_path: str):
+        static_root = STATIC_DIR.resolve()
         if rel_path in ("", "/"):
-            target = STATIC_DIR / "index.html"
+            target = (static_root / "index.html").resolve()
         else:
-            clean = rel_path.lstrip("/")
+            decoded = urllib.parse.unquote(rel_path)
+            if "\x00" in decoded or "\\" in decoded:
+                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
+                return
+            clean = decoded.lstrip("/")
             if clean.startswith("static/"):
                 clean = clean[len("static/") :]
-            target = (STATIC_DIR / clean).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())):
+            target = (static_root / clean).resolve()
+            if not _is_path_within(target, static_root):
                 self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
                 return
 
